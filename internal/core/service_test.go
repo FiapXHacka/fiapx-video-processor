@@ -246,6 +246,72 @@ func TestProcess_RedeliveryReusesExistingResult(t *testing.T) {
 	}
 }
 
+func TestProcess_ExistingResultWithoutFrameCountIsProcessedAgain(t *testing.T) {
+	for _, count := range []string{"", "0", "abc"} {
+		f := newFixture(t)
+		f.storage.existing[ResultKey(userID, videoID)] = ObjectInfo{SizeBytes: 42, Metadata: map[string]string{MetaFrameCount: count}}
+
+		if err := f.service().Process(context.Background(), validJob()); err != nil {
+			t.Fatalf("Process() error = %v", err)
+		}
+
+		assertEvents(t, f.publisher.events, "started", "processed")
+		if r := f.publisher.processed[0]; r.Reused || r.FrameCount != 3 {
+			t.Fatalf("count %q: result = %+v", count, r)
+		}
+	}
+}
+
+func TestProcess_FPSIsCapped(t *testing.T) {
+	f := newFixture(t)
+	f.limits.MaxFPS = 2
+	job := validJob()
+	job.FPS = 30
+
+	if err := f.service().Process(context.Background(), job); err != nil {
+		t.Fatalf("Process() error = %v", err)
+	}
+
+	if f.extractor.gotFPS != 2 {
+		t.Fatalf("fps = %v, want 2", f.extractor.gotFPS)
+	}
+}
+
+func TestProcess_MediaTimeoutIsAPermanentFailure(t *testing.T) {
+	f := newFixture(t)
+	f.limits.MediaTimeout = 10 * time.Millisecond
+	f.extractor.onRun = func(ctx context.Context) { <-ctx.Done() }
+	f.extractor.err = context.DeadlineExceeded
+
+	if err := f.service().Process(context.Background(), validJob()); err != nil {
+		t.Fatalf("Process() error = %v, want nil (ack)", err)
+	}
+
+	assertEvents(t, f.publisher.events, "started", "failed")
+	if got := f.publisher.failures[0].Code; got != ErrProcessingTimeout {
+		t.Fatalf("code = %s", got)
+	}
+}
+
+func TestProcess_ConcurrentDeliveriesOfTheSameVideoDoNotShareFiles(t *testing.T) {
+	f := newFixture(t)
+	second := newFixture(t)
+	second.workDir = f.workDir
+	// The second delivery runs completely (including its cleanup) in the middle of the first one.
+	f.extractor.onRun = func(context.Context) {
+		if err := second.service().Process(context.Background(), validJob()); err != nil {
+			t.Errorf("second Process() error = %v", err)
+		}
+	}
+
+	if err := f.service().Process(context.Background(), validJob()); err != nil {
+		t.Fatalf("first Process() error = %v", err)
+	}
+
+	assertEvents(t, f.publisher.events, "started", "processed")
+	assertWorkDirEmpty(t, f.workDir)
+}
+
 func TestProcess_PermanentFailuresArePublishedAndAcked(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -298,6 +364,8 @@ func TestProcess_TransientFailuresAreNotAcked(t *testing.T) {
 	}{
 		{name: "stat fails", arrange: func(f *fixture) { f.storage.statErr = errors.New("s3 timeout") }},
 		{name: "download fails", arrange: func(f *fixture) { f.storage.downloadErr = errors.New("s3 timeout") }},
+		{name: "ffprobe missing", arrange: func(f *fixture) { f.probe.err = fmt.Errorf("%w: not found", ErrInfrastructure) }},
+		{name: "ffmpeg killed", arrange: func(f *fixture) { f.extractor.err = fmt.Errorf("%w: signal: killed", ErrInfrastructure) }},
 		{name: "upload fails", arrange: func(f *fixture) { f.storage.uploadErr = errors.New("s3 timeout") }},
 		{name: "started not confirmed", arrange: func(f *fixture) { f.publisher.failOn = "started" }},
 		{name: "processed not confirmed", arrange: func(f *fixture) { f.publisher.failOn = "processed" }},

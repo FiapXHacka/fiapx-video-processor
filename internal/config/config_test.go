@@ -17,10 +17,10 @@ func TestLoad_Defaults(t *testing.T) {
 		t.Fatalf("Load() error = %v", err)
 	}
 	want := Config{
-		WorkDir: "/work", FramesPerSecond: 1, Concurrency: 2,
+		WorkDir: "/work", FramesPerSecond: 1, MaxFPS: 2, Concurrency: 2,
 		MaxVideoDuration: 10 * time.Minute, MaxVideoSizeBytes: 500 << 20,
-		FFmpegThreads: 1, FFmpegTimeout: 15 * time.Minute,
-		HealthAddr: ":8080", ShutdownTimeout: 9 * time.Minute, LogLevel: slog.LevelInfo,
+		FFmpegThreads: 1, FFmpegTimeout: 15 * time.Minute, JobTimeout: 25 * time.Minute,
+		HealthAddr: ":8080", ShutdownTimeout: 26 * time.Minute, LogLevel: slog.LevelInfo,
 	}
 	if cfg != want {
 		t.Fatalf("Load() = %+v, want %+v", cfg, want)
@@ -31,7 +31,8 @@ func TestLoad_Overrides(t *testing.T) {
 	cfg, err := Load(env(map[string]string{
 		"WORK_DIR": "/tmp/w", "FRAMES_PER_SECOND": "0.5", "WORKER_CONCURRENCY": "4",
 		"MAX_VIDEO_DURATION": "30m", "MAX_VIDEO_SIZE_BYTES": "1024", "FFMPEG_THREADS": "2",
-		"FFMPEG_TIMEOUT": "90s", "HEALTH_ADDR": ":9090", "SHUTDOWN_TIMEOUT": "1m", "LOG_LEVEL": "debug",
+		"FFMPEG_TIMEOUT": "90s", "JOB_TIMEOUT": "2m", "HEALTH_ADDR": ":9090", "SHUTDOWN_TIMEOUT": "3m",
+		"MAX_FRAMES_PER_SECOND": "5", "LOG_LEVEL": "debug",
 	}))
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
@@ -39,8 +40,23 @@ func TestLoad_Overrides(t *testing.T) {
 	if cfg.WorkDir != "/tmp/w" || cfg.FramesPerSecond != 0.5 || cfg.Concurrency != 4 ||
 		cfg.MaxVideoDuration != 30*time.Minute || cfg.MaxVideoSizeBytes != 1024 || cfg.FFmpegThreads != 2 ||
 		cfg.FFmpegTimeout != 90*time.Second || cfg.HealthAddr != ":9090" ||
-		cfg.ShutdownTimeout != time.Minute || cfg.LogLevel != slog.LevelDebug {
+		cfg.ShutdownTimeout != 3*time.Minute || cfg.JobTimeout != 2*time.Minute || cfg.MaxFPS != 5 || cfg.LogLevel != slog.LevelDebug {
 		t.Fatalf("Load() = %+v", cfg)
+	}
+}
+
+func TestLoad_RejectsLimitsThatDoNotFitInEachOther(t *testing.T) {
+	tests := map[string]map[string]string{
+		"JOB_TIMEOUT":           {"JOB_TIMEOUT": "15m"},
+		"SHUTDOWN_TIMEOUT":      {"SHUTDOWN_TIMEOUT": "9m"},
+		"MAX_FRAMES_PER_SECOND": {"FRAMES_PER_SECOND": "3"},
+	}
+	for key, vars := range tests {
+		t.Run(key, func(t *testing.T) {
+			if _, err := Load(env(vars)); err == nil || !strings.Contains(err.Error(), key) {
+				t.Fatalf("Load() error = %v, want it to mention %s", err, key)
+			}
+		})
 	}
 }
 

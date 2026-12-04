@@ -6,12 +6,14 @@ package ffmpeg
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/FiapXHacka/fiapx-video-processor/internal/core"
 )
@@ -49,14 +51,20 @@ func (e Extractor) Extract(ctx context.Context, videoPath, outDir string, fps fl
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, fmt.Errorf("ffmpeg: %w: %s", err, tail(out))
+		return nil, commandError("ffmpeg", err, out)
 	}
 
 	frames, err := filepath.Glob(filepath.Join(outDir, "frame_*.png"))
 	if err != nil {
 		return nil, fmt.Errorf("listing frames: %w", err)
 	}
-	sort.Strings(frames) // zero-padded names sort correctly up to 9999 frames (well above the duration limit)
+	// %04d grows past 9999, so shorter names come first (frame_9999 < frame_10000).
+	sort.Slice(frames, func(i, j int) bool {
+		if len(frames[i]) != len(frames[j]) {
+			return len(frames[i]) < len(frames[j])
+		}
+		return frames[i] < frames[j]
+	})
 	return frames, nil
 }
 
@@ -89,7 +97,12 @@ func (p Probe) Probe(ctx context.Context, videoPath string) (core.VideoInfo, err
 		if ctx.Err() != nil {
 			return core.VideoInfo{}, ctx.Err()
 		}
-		return core.VideoInfo{}, fmt.Errorf("ffprobe: %w", err)
+		var exit *exec.ExitError
+		var stderr []byte
+		if errors.As(err, &exit) {
+			stderr = exit.Stderr // filled by Output()
+		}
+		return core.VideoInfo{}, commandError("ffprobe", err, stderr)
 	}
 
 	var parsed probeOutput
@@ -111,6 +124,23 @@ func (p Probe) Probe(ctx context.Context, videoPath string) (core.VideoInfo, err
 		return core.VideoInfo{}, fmt.Errorf("invalid duration %q: %w", parsed.Format.Duration, err)
 	}
 	return core.VideoInfo{DurationSeconds: duration}, nil
+}
+
+// commandError separates bad content (the process ran and exited with an error) from infrastructure problems:
+// it could not start, was killed by a signal (e.g. OOM), or ran out of disk or memory.
+func commandError(name string, err error, output []byte) error {
+	wrapped := fmt.Errorf("%s: %w: %s", name, err, tail(output))
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return fmt.Errorf("%w: %w", core.ErrInfrastructure, wrapped)
+	}
+	status, ok := exit.Sys().(syscall.WaitStatus)
+	text := strings.ToLower(string(output))
+	if (ok && status.Signaled()) ||
+		strings.Contains(text, "no space left on device") || strings.Contains(text, "cannot allocate memory") {
+		return fmt.Errorf("%w: %w", core.ErrInfrastructure, wrapped)
+	}
+	return wrapped
 }
 
 func binary(configured, fallback string) string {

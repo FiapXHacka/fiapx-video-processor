@@ -49,22 +49,24 @@ O núcleo decide o destino da mensagem:
 |---|---|---|
 | `nil` | resultado (`processed` ou `failed`) publicado e confirmado | ack |
 | `ErrMalformedJob` | mensagem sem ids válidos, não há a quem reportar | ack + log |
-| outro erro | transitório (S3, broker) | retry em processo (1 s, 4 s, 16 s); esgotado → `reject(requeue=false)` → DLQ (ADR-0007) |
-| `context.Canceled` | shutdown | `nack(requeue=true)`: não conta tentativa |
+| outro erro | transitório (S3, broker, disco cheio, ffmpeg morto ou ausente) | retry em processo com backoff (ADR-0018), dentro do `JOB_TIMEOUT`; esgotado → `reject(requeue=false)` → DLQ (ADR-0007) |
+| `context.Canceled` | shutdown | `nack(requeue=true)`; gasta uma entrega do `x-delivery-limit` |
 
 ## Configuração
 
 | Variável | Padrão | Descrição |
 |---|---|---|
-| `WORK_DIR` | `/work` | Diretório temporário (um subdiretório por vídeo, sempre removido) |
+| `WORK_DIR` | `/work` | Diretório temporário (um subdiretório por execução, sempre removido) |
 | `FRAMES_PER_SECOND` | `1` | Taxa de extração |
+| `MAX_FRAMES_PER_SECOND` | `2` | Teto para o `fps` pedido na mensagem (acima disso, é reduzido) |
 | `WORKER_CONCURRENCY` | `2` | Vídeos processados em paralelo por pod |
 | `MAX_VIDEO_DURATION` | `10m` | Duração máxima (ADR-0018) |
 | `MAX_VIDEO_SIZE_BYTES` | `524288000` | Tamanho máximo (500 MB) |
 | `FFMPEG_THREADS` | `1` | Threads do ffmpeg por vídeo |
-| `FFMPEG_TIMEOUT` | `15m` | Tempo máximo de extração |
+| `FFMPEG_TIMEOUT` | `15m` | Tempo máximo de ffprobe + ffmpeg; estourou → `PROCESSING_TIMEOUT` |
+| `JOB_TIMEOUT` | `25m` | Tempo máximo de uma entrega, com download, upload e retries (maior que `FFMPEG_TIMEOUT`) |
 | `HEALTH_ADDR` | `:8080` | Endereço do servidor de health |
-| `SHUTDOWN_TIMEOUT` | `9m` | Tempo para terminar o vídeo atual no SIGTERM |
+| `SHUTDOWN_TIMEOUT` | `26m` | Tempo para terminar o vídeo atual no SIGTERM (maior que `JOB_TIMEOUT`, menor que o `terminationGracePeriodSeconds`) |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 
 ## Desenvolvimento

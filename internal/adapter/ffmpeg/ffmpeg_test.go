@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/FiapXHacka/fiapx-video-processor/internal/core"
 )
 
 // These are integration tests with the real binaries. CI installs ffmpeg; locally they are
@@ -69,7 +71,7 @@ func TestExtractor_InvalidFile(t *testing.T) {
 
 	_, err := Extractor{}.Extract(context.Background(), bogus, t.TempDir(), 1)
 
-	if err == nil || !strings.Contains(err.Error(), "ffmpeg") {
+	if err == nil || !strings.Contains(err.Error(), "ffmpeg") || errors.Is(err, core.ErrInfrastructure) {
 		t.Fatalf("Extract() error = %v, want ffmpeg error", err)
 	}
 }
@@ -115,8 +117,63 @@ func TestProbe_RejectsNonVideo(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := (Probe{}).Probe(context.Background(), bogus); err == nil {
-		t.Fatal("Probe() want error for a non-video file")
+	_, err := (Probe{}).Probe(context.Background(), bogus)
+
+	if err == nil || errors.Is(err, core.ErrInfrastructure) {
+		t.Fatalf("Probe() error = %v, want a content error", err)
+	}
+	if !strings.Contains(err.Error(), "Invalid data") {
+		t.Fatalf("Probe() error = %v, want ffprobe's stderr in it", err)
+	}
+}
+
+// script writes a fake binary, so these run without ffmpeg installed.
+func script(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "fake")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil { // #nosec G306 -- must be executable
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestErrorsAreClassified(t *testing.T) {
+	tests := []struct {
+		name      string
+		binary    string
+		wantInfra bool
+	}{
+		{"missing binary", "/does/not/exist", true},
+		{"killed by a signal", script(t, "kill -9 $$"), true},
+		{"disk full", script(t, "echo 'av_interleaved_write_frame(): No space left on device' >&2; exit 1"), true},
+		{"bad content", script(t, "echo 'moov atom not found' >&2; exit 1"), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, probeErr := Probe{Binary: tt.binary}.Probe(context.Background(), "x")
+			_, extractErr := Extractor{Binary: tt.binary}.Extract(context.Background(), "x", t.TempDir(), 1)
+
+			for _, err := range []error{probeErr, extractErr} {
+				if err == nil || errors.Is(err, core.ErrInfrastructure) != tt.wantInfra {
+					t.Errorf("error = %v, want infrastructure = %v", err, tt.wantInfra)
+				}
+			}
+		})
+	}
+}
+
+func TestExtractor_OrdersFramesPast9999(t *testing.T) {
+	out := t.TempDir()
+	for _, n := range []string{"1001", "9999", "10000"} {
+		if err := os.WriteFile(filepath.Join(out, "frame_"+n+".png"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	frames, err := Extractor{Binary: script(t, "exit 0")}.Extract(context.Background(), "x", out, 1)
+
+	if err != nil || len(frames) != 3 || filepath.Base(frames[2]) != "frame_10000.png" {
+		t.Fatalf("frames = %v, err = %v", frames, err)
 	}
 }
 

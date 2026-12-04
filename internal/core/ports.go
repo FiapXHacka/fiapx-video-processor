@@ -2,8 +2,13 @@ package core
 
 import (
 	"context"
+	"errors"
 	"io"
 )
+
+// ErrInfrastructure marks a probe/extraction failure that is not the video's fault (binary missing, process
+// killed, disk full). The service treats it as transient; any other adapter error means the content is bad.
+var ErrInfrastructure = errors.New("infrastructure failure")
 
 // ObjectInfo is what the use case needs to know about an object that already exists.
 type ObjectInfo struct {
@@ -11,7 +16,7 @@ type ObjectInfo struct {
 	Metadata  map[string]string
 }
 
-// Storage is the object store holding uploaded videos and generated zips (S3 / MinIO).
+// Storage is the object store holding uploaded videos and generated zips (S3; RustFS locally).
 type Storage interface {
 	// Download copies the object at key to the local file dst.
 	Download(ctx context.Context, key, dst string) error
@@ -27,12 +32,13 @@ type VideoInfo struct {
 	DurationSeconds float64
 }
 
-// VideoProbe inspects the content (not the file name) of a video.
+// VideoProbe inspects the content (not the file name) of a video. See ErrInfrastructure for its errors.
 type VideoProbe interface {
 	Probe(ctx context.Context, videoPath string) (VideoInfo, error)
 }
 
 // FrameExtractor writes one image per 1/fps seconds into outDir and returns the paths in order.
+// See ErrInfrastructure for its errors.
 type FrameExtractor interface {
 	Extract(ctx context.Context, videoPath, outDir string, fps float64) ([]string, error)
 }

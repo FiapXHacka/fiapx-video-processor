@@ -14,11 +14,13 @@ import (
 type Config struct {
 	WorkDir           string
 	FramesPerSecond   float64
+	MaxFPS            float64
 	Concurrency       int
 	MaxVideoDuration  time.Duration
 	MaxVideoSizeBytes int64
 	FFmpegThreads     int
 	FFmpegTimeout     time.Duration
+	JobTimeout        time.Duration
 	HealthAddr        string
 	ShutdownTimeout   time.Duration
 	LogLevel          slog.Level
@@ -31,18 +33,23 @@ func Load(getenv func(string) string) (Config, error) {
 	cfg := Config{
 		WorkDir:           r.str("WORK_DIR", "/work"),
 		FramesPerSecond:   r.float("FRAMES_PER_SECOND", 1),
+		MaxFPS:            r.float("MAX_FRAMES_PER_SECOND", 2),
 		Concurrency:       r.int("WORKER_CONCURRENCY", 2),
 		MaxVideoDuration:  r.duration("MAX_VIDEO_DURATION", 10*time.Minute),
 		MaxVideoSizeBytes: r.int64("MAX_VIDEO_SIZE_BYTES", 500<<20),
 		FFmpegThreads:     r.int("FFMPEG_THREADS", 1),
 		FFmpegTimeout:     r.duration("FFMPEG_TIMEOUT", 15*time.Minute),
+		JobTimeout:        r.duration("JOB_TIMEOUT", 25*time.Minute),
 		HealthAddr:        r.str("HEALTH_ADDR", ":8080"),
-		ShutdownTimeout:   r.duration("SHUTDOWN_TIMEOUT", 9*time.Minute),
+		ShutdownTimeout:   r.duration("SHUTDOWN_TIMEOUT", 26*time.Minute),
 		LogLevel:          r.level("LOG_LEVEL", slog.LevelInfo),
 	}
 
 	if cfg.FramesPerSecond <= 0 {
 		r.fail("FRAMES_PER_SECOND", "must be > 0")
+	}
+	if cfg.MaxFPS < cfg.FramesPerSecond {
+		r.fail("MAX_FRAMES_PER_SECOND", "must be >= FRAMES_PER_SECOND")
 	}
 	if cfg.Concurrency < 1 {
 		r.fail("WORKER_CONCURRENCY", "must be >= 1")
@@ -52,6 +59,13 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	if cfg.FFmpegTimeout <= 0 {
 		r.fail("FFMPEG_TIMEOUT", "must be > 0")
+	}
+	// Each limit must fit in the next one (ADR-0007, "Orçamento de tempo"): otherwise a healthy video is killed halfway.
+	if cfg.JobTimeout <= cfg.FFmpegTimeout {
+		r.fail("JOB_TIMEOUT", "must be greater than FFMPEG_TIMEOUT")
+	}
+	if cfg.ShutdownTimeout <= cfg.JobTimeout {
+		r.fail("SHUTDOWN_TIMEOUT", "must be greater than JOB_TIMEOUT")
 	}
 	if strings.TrimSpace(cfg.WorkDir) == "" {
 		r.fail("WORK_DIR", "must not be empty")
