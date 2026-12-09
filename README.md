@@ -37,7 +37,7 @@ internal/core/         caso de uso ProcessVideo + portas (Storage, VideoProbe, F
 internal/adapter/
   ffmpeg/              Extractor e Probe (binários ffmpeg/ffprobe)
   archive/             Zip em streaming
-  s3/                  (issue #4)
+  s3store/            core.Storage: download em ranges paralelos e upload multipart em streaming (S3 / RustFS)
   amqp/                consumer (#2) e publisher (#5)
 internal/config/       variáveis de ambiente
 internal/health/       /health/live e /health/ready
@@ -68,6 +68,12 @@ O núcleo decide o destino da mensagem:
 | `HEALTH_ADDR` | `:8080` | Endereço do servidor de health |
 | `SHUTDOWN_TIMEOUT` | `26m` | Tempo para terminar o vídeo atual no SIGTERM (maior que `JOB_TIMEOUT`, menor que o `terminationGracePeriodSeconds`) |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
+| `S3_BUCKET` | — (obrigatória) | Bucket de vídeos e zips |
+| `S3_ENDPOINT` | vazio (AWS) | Endpoint S3-compatível, ex.: `http://s3:9000` (RustFS no compose) |
+| `S3_FORCE_PATH_STYLE` | `false` | `true` para stores S3-compatíveis |
+| `S3_PART_SIZE_BYTES` | `16777216` | Tamanho da parte (mín. 5 MiB). Memória por transferência ≈ parte × concorrência |
+| `S3_UPLOAD_CONCURRENCY` | `4` | Partes transferidas em paralelo por objeto |
+| `AWS_*` | cadeia padrão | Credenciais e região (IRSA no EKS; `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_REGION` localmente) |
 
 ## Desenvolvimento
 

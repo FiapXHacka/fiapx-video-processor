@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/FiapXHacka/fiapx-video-processor/internal/adapter/s3store"
 	"github.com/FiapXHacka/fiapx-video-processor/internal/config"
 	"github.com/FiapXHacka/fiapx-video-processor/internal/health"
 )
@@ -45,10 +46,21 @@ func run() error {
 		}
 	}()
 
-	// Wiring of core.NewService comes with its missing adapters, each in its own issue:
-	// #4 S3 (core.Storage), #5 AMQP publisher (core.EventPublisher) and #2 the AMQP consumer
-	// that calls Process for each video.uploaded. ffmpeg.Extractor, ffmpeg.Probe and
-	// archive.Zip are ready to be plugged in.
+	storage, err := s3store.New(ctx, s3store.Config{
+		Bucket:            cfg.S3Bucket,
+		Endpoint:          cfg.S3Endpoint,
+		ForcePathStyle:    cfg.S3ForcePathStyle,
+		PartSize:          cfg.S3PartSize,
+		UploadConcurrency: cfg.S3UploadConcurrency,
+	})
+	if err != nil {
+		return fmt.Errorf("creating object storage: %w", err)
+	}
+	checks.Add("storage", storage.Check)
+
+	// Still to wire, each in its own issue: #5 AMQP publisher (core.EventPublisher) and #2 the AMQP
+	// consumer that calls core.NewService(...).Process for each video.uploaded with storage,
+	// ffmpeg.Extractor, ffmpeg.Probe and archive.Zip.
 
 	log.Info("video-processor started",
 		"health_addr", cfg.HealthAddr, "concurrency", cfg.Concurrency, "fps", cfg.FramesPerSecond)
