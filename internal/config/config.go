@@ -31,6 +31,10 @@ type Config struct {
 	S3ForcePathStyle    bool
 	S3PartSize          int64
 	S3UploadConcurrency int
+
+	// Messaging (ADR-0005/0006).
+	RabbitMQURI           string
+	PublishConfirmTimeout time.Duration
 }
 
 // Load reads the configuration using getenv (os.Getenv in production, a map in tests)
@@ -56,6 +60,9 @@ func Load(getenv func(string) string) (Config, error) {
 		S3ForcePathStyle:    r.bool("S3_FORCE_PATH_STYLE", false),
 		S3PartSize:          r.int64("S3_PART_SIZE_BYTES", 16<<20),
 		S3UploadConcurrency: r.int("S3_UPLOAD_CONCURRENCY", 4),
+
+		RabbitMQURI:           r.str("RABBITMQ_URI", ""),
+		PublishConfirmTimeout: r.duration("PUBLISH_CONFIRM_TIMEOUT", 10*time.Second),
 	}
 
 	if cfg.FramesPerSecond <= 0 {
@@ -79,6 +86,12 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	if cfg.ShutdownTimeout <= cfg.JobTimeout {
 		r.fail("SHUTDOWN_TIMEOUT", "must be greater than JOB_TIMEOUT")
+	}
+	if cfg.RabbitMQURI == "" {
+		r.fail("RABBITMQ_URI", "is required")
+	}
+	if cfg.PublishConfirmTimeout <= 0 {
+		r.fail("PUBLISH_CONFIRM_TIMEOUT", "must be > 0")
 	}
 	if cfg.S3Bucket == "" {
 		r.fail("S3_BUCKET", "is required")

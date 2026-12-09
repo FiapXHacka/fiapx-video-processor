@@ -35,6 +35,12 @@ jobs:
 
       - run: go vet ./...
 
+      # The event tests validate against a copy of the platform contract; fail when the copy drifts.
+      - name: Contract copy is up to date with fiapx
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/FiapXHacka/fiapx/main/docs/contracts/asyncapi.yaml \
+            | diff -u - internal/adapter/rabbitmq/testdata/asyncapi.yaml
+
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.15.0
