@@ -325,6 +325,7 @@ func TestProcess_PermanentFailuresArePublishedAndAcked(t *testing.T) {
 		{name: "ffmpeg fails", arrange: func(f *fixture) { f.extractor.err = errors.New("exit status 1") }, wantCode: ErrInvalidVideo, started: true},
 		{name: "no frames", arrange: func(f *fixture) { f.extractor.frames = 0 }, wantCode: ErrNoFramesExtracted, started: true},
 		{name: "too large", job: func(j Job) Job { j.SizeBytes = 501 << 20; return j }, wantCode: ErrVideoTooLarge},
+		{name: "source object missing", arrange: func(f *fixture) { f.storage.downloadErr = fmt.Errorf("get: %w", ErrObjectNotFound) }, wantCode: ErrInvalidVideo, started: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

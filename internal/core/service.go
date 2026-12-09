@@ -123,6 +123,10 @@ func (s *Service) run(ctx context.Context, job Job, key string) (Result, error) 
 
 	source := filepath.Join(dir, "source"+safeExt(job.FileName))
 	if err := s.deps.Storage.Download(ctx, job.SourceKey, source); err != nil {
+		if errors.Is(err, ErrObjectNotFound) {
+			// Removed by the lifecycle rule or never uploaded: retrying cannot fix it.
+			return Result{}, permanent(ErrInvalidVideo, "o arquivo enviado não foi encontrado", err)
+		}
 		return Result{}, fmt.Errorf("downloading source: %w", err)
 	}
 
