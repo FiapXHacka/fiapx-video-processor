@@ -21,6 +21,7 @@ type Job struct {
 	SourceKey   string
 	FPS         float64
 	Attempt     int
+	TraceParent string // W3C traceparent of the incoming event, propagated to the outcome events
 }
 
 var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)

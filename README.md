@@ -38,7 +38,7 @@ internal/adapter/
   ffmpeg/              Extractor e Probe (binários ffmpeg/ffprobe)
   archive/             Zip em streaming
   s3store/            core.Storage: download em ranges paralelos e upload multipart em streaming (S3 / RustFS)
-  amqp/                consumer (#2) e publisher (#5)
+  rabbitmq/            publisher de CloudEvents com confirms e mandatory (consumer: #2)
 internal/config/       variáveis de ambiente
 internal/health/       /health/live e /health/ready
 ```
@@ -74,6 +74,8 @@ O núcleo decide o destino da mensagem:
 | `S3_PART_SIZE_BYTES` | `16777216` | Tamanho da parte (mín. 5 MiB). Memória por transferência ≈ parte × concorrência |
 | `S3_UPLOAD_CONCURRENCY` | `4` | Partes transferidas em paralelo por objeto |
 | `AWS_*` | cadeia padrão | Credenciais e região (IRSA no EKS; `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_REGION` localmente) |
+| `RABBITMQ_URI` | — (obrigatória) | Conexão AMQP, ex.: `amqp://processor_svc:…@rabbitmq:5672/` |
+| `PUBLISH_CONFIRM_TIMEOUT` | `10s` | Espera máxima pela confirmação do broker por evento |
 
 ## Desenvolvimento
 
