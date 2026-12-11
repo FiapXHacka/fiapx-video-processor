@@ -47,8 +47,8 @@ func NewService(deps Deps, workDir string, limits Limits, log *slog.Logger) *Ser
 // Process handles one job and tells the consumer what to do with the message:
 //
 //   - nil: the outcome (processed or failed) was published, ack the message.
-//   - ErrMalformedJob: nothing can be reported, ack and log.
-//   - context.Canceled: shutdown, nack with requeue.
+//   - ErrMalformedJob: nothing can be reported, reject to the DLQ so the event is not lost.
+//   - context.Canceled: the job was interrupted (connection lost), the broker redelivers it.
 //   - any other error: transient (storage, broker, disk, killed process), do NOT ack: the consumer retries in
 //     process and finally rejects the message to the DLQ (ADR-0007).
 func (s *Service) Process(ctx context.Context, job Job) error {

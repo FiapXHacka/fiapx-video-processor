@@ -27,7 +27,7 @@ type Job struct {
 var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
 // ErrMalformedJob means the message cannot be processed nor reported: it has no valid ids.
-// The consumer must ack and log it instead of requeueing (it would never succeed).
+// The consumer rejects it to the DLQ instead of requeueing (it would never succeed) and keeps it for inspection.
 var ErrMalformedJob = errors.New("malformed job")
 
 // Validate guards the ids because they become file paths and object keys (no path traversal).

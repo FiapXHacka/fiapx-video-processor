@@ -38,7 +38,7 @@ internal/adapter/
   ffmpeg/              Extractor e Probe (binários ffmpeg/ffprobe)
   archive/             Zip em streaming
   s3store/            core.Storage: download em ranges paralelos e upload multipart em streaming (S3 / RustFS)
-  rabbitmq/            publisher de CloudEvents com confirms e mandatory (consumer: #2)
+  rabbitmq/            consumer de video.uploaded (N canais, prefetch 1, ack manual) e publisher com confirms e mandatory
 internal/config/       variáveis de ambiente
 internal/health/       /health/live e /health/ready
 ```
@@ -48,9 +48,20 @@ O núcleo decide o destino da mensagem:
 | Retorno de `Process` | Significado | Ação do consumer |
 |---|---|---|
 | `nil` | resultado (`processed` ou `failed`) publicado e confirmado | ack |
-| `ErrMalformedJob` | mensagem sem ids válidos, não há a quem reportar | ack + log |
-| outro erro | transitório (S3, broker, disco cheio, ffmpeg morto ou ausente) | retry em processo com backoff (ADR-0018), dentro do `JOB_TIMEOUT`; esgotado → `reject(requeue=false)` → DLQ (ADR-0007) |
-| `context.Canceled` | shutdown | `nack(requeue=true)`; gasta uma entrega do `x-delivery-limit` |
+| `ErrMalformedJob` | mensagem sem ids válidos, não há a quem reportar | `reject(requeue=false)` → DLQ, para não perder o evento |
+| outro erro | transitório (S3, broker, disco cheio, ffmpeg morto ou ausente) | `reject(requeue=false)` → DLQ (ADR-0007). O retry em processo por operação (ADR-0018) entra no #6 |
+| `context.Canceled` | conexão perdida no meio do vídeo | o broker reentrega sozinho (gasta uma entrega do `x-delivery-limit`) |
+
+Antes de chegar ao núcleo, o consumer descarta (ack + log) envelopes sem `id` ou de outro `type` e manda para a DLQ
+corpos que não decodificam (regra 5 de `04-mensageria.md`).
+
+**Shutdown (SIGTERM):** o consumer cancela as assinaturas (nenhuma mensagem nova), espera os vídeos em andamento
+terminarem (cada um limitado pelo `JOB_TIMEOUT`), faz o ack e só então fecha a conexão. Assim o vídeo não volta para a
+fila nem gasta uma entrega. Se a conexão cair, os jobs em andamento são cancelados e o consumer reconecta com backoff
+(1 s até 30 s). O `/health/ready` inclui `consumer`, que fica fora do ar enquanto não está consumindo.
+
+A fila `video-processor.video-uploaded` e a DLQ são declaradas na subida com os mesmos argumentos do
+`local/rabbitmq/definitions.json` do repo fiapx (quorum, `x-delivery-limit=3`, DLX, `x-consumer-timeout=40min`).
 
 ## Configuração
 
