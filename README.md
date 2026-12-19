@@ -37,8 +37,8 @@ internal/core/         caso de uso ProcessVideo + portas (Storage, VideoProbe, F
 internal/adapter/
   ffmpeg/              Extractor e Probe (binários ffmpeg/ffprobe)
   archive/             Zip em streaming
-  s3/                  (issue #4)
-  amqp/                consumer (#2) e publisher (#5)
+  s3store/            core.Storage: download em ranges paralelos e upload multipart em streaming (S3 / RustFS)
+  rabbitmq/            consumer de video.uploaded (N canais, prefetch 1, ack manual) e publisher com confirms e mandatory
 internal/config/       variáveis de ambiente
 internal/health/       /health/live e /health/ready
 ```
@@ -48,9 +48,20 @@ O núcleo decide o destino da mensagem:
 | Retorno de `Process` | Significado | Ação do consumer |
 |---|---|---|
 | `nil` | resultado (`processed` ou `failed`) publicado e confirmado | ack |
-| `ErrMalformedJob` | mensagem sem ids válidos, não há a quem reportar | ack + log |
-| outro erro | transitório (S3, broker, disco cheio, ffmpeg morto ou ausente) | retry em processo com backoff (ADR-0018), dentro do `JOB_TIMEOUT`; esgotado → `reject(requeue=false)` → DLQ (ADR-0007) |
-| `context.Canceled` | shutdown | `nack(requeue=true)`; gasta uma entrega do `x-delivery-limit` |
+| `ErrMalformedJob` | mensagem sem ids válidos, não há a quem reportar | `reject(requeue=false)` → DLQ, para não perder o evento |
+| outro erro | transitório (S3, broker, disco cheio, ffmpeg morto ou ausente) | `reject(requeue=false)` → DLQ (ADR-0007). O retry em processo por operação (ADR-0018) entra no #6 |
+| `context.Canceled` | conexão perdida no meio do vídeo | o broker reentrega sozinho (gasta uma entrega do `x-delivery-limit`) |
+
+Antes de chegar ao núcleo, o consumer descarta (ack + log) envelopes sem `id` ou de outro `type` e manda para a DLQ
+corpos que não decodificam (regra 5 de `04-mensageria.md`).
+
+**Shutdown (SIGTERM):** o consumer cancela as assinaturas (nenhuma mensagem nova), espera os vídeos em andamento
+terminarem (cada um limitado pelo `JOB_TIMEOUT`), faz o ack e só então fecha a conexão. Assim o vídeo não volta para a
+fila nem gasta uma entrega. Se a conexão cair, os jobs em andamento são cancelados e o consumer reconecta com backoff
+(1 s até 30 s). O `/health/ready` inclui `consumer`, que fica fora do ar enquanto não está consumindo.
+
+A fila `video-processor.video-uploaded` e a DLQ são declaradas na subida com os mesmos argumentos do
+`local/rabbitmq/definitions.json` do repo fiapx (quorum, `x-delivery-limit=3`, DLX, `x-consumer-timeout=40min`).
 
 ## Configuração
 
@@ -68,6 +79,14 @@ O núcleo decide o destino da mensagem:
 | `HEALTH_ADDR` | `:8080` | Endereço do servidor de health |
 | `SHUTDOWN_TIMEOUT` | `26m` | Tempo para terminar o vídeo atual no SIGTERM (maior que `JOB_TIMEOUT`, menor que o `terminationGracePeriodSeconds`) |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
+| `S3_BUCKET` | — (obrigatória) | Bucket de vídeos e zips |
+| `S3_ENDPOINT` | vazio (AWS) | Endpoint S3-compatível, ex.: `http://s3:9000` (RustFS no compose) |
+| `S3_FORCE_PATH_STYLE` | `false` | `true` para stores S3-compatíveis |
+| `S3_PART_SIZE_BYTES` | `16777216` | Tamanho da parte (mín. 5 MiB). Memória por transferência ≈ parte × concorrência |
+| `S3_UPLOAD_CONCURRENCY` | `4` | Partes transferidas em paralelo por objeto |
+| `AWS_*` | cadeia padrão | Credenciais e região (IRSA no EKS; `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_REGION` localmente) |
+| `RABBITMQ_URI` | — (obrigatória) | Conexão AMQP, ex.: `amqp://processor_svc:…@rabbitmq:5672/` |
+| `PUBLISH_CONFIRM_TIMEOUT` | `10s` | Espera máxima pela confirmação do broker por evento |
 
 ## Desenvolvimento
 

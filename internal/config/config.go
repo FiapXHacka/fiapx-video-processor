@@ -24,6 +24,17 @@ type Config struct {
 	HealthAddr        string
 	ShutdownTimeout   time.Duration
 	LogLevel          slog.Level
+
+	// Object storage (ADR-0008). Credentials and region come from the AWS default chain.
+	S3Bucket            string
+	S3Endpoint          string
+	S3ForcePathStyle    bool
+	S3PartSize          int64
+	S3UploadConcurrency int
+
+	// Messaging (ADR-0005/0006).
+	RabbitMQURI           string
+	PublishConfirmTimeout time.Duration
 }
 
 // Load reads the configuration using getenv (os.Getenv in production, a map in tests)
@@ -43,6 +54,15 @@ func Load(getenv func(string) string) (Config, error) {
 		HealthAddr:        r.str("HEALTH_ADDR", ":8080"),
 		ShutdownTimeout:   r.duration("SHUTDOWN_TIMEOUT", 26*time.Minute),
 		LogLevel:          r.level("LOG_LEVEL", slog.LevelInfo),
+
+		S3Bucket:            r.str("S3_BUCKET", ""),
+		S3Endpoint:          r.str("S3_ENDPOINT", ""),
+		S3ForcePathStyle:    r.bool("S3_FORCE_PATH_STYLE", false),
+		S3PartSize:          r.int64("S3_PART_SIZE_BYTES", 16<<20),
+		S3UploadConcurrency: r.int("S3_UPLOAD_CONCURRENCY", 4),
+
+		RabbitMQURI:           r.str("RABBITMQ_URI", ""),
+		PublishConfirmTimeout: r.duration("PUBLISH_CONFIRM_TIMEOUT", 10*time.Second),
 	}
 
 	if cfg.FramesPerSecond <= 0 {
@@ -67,6 +87,21 @@ func Load(getenv func(string) string) (Config, error) {
 	if cfg.ShutdownTimeout <= cfg.JobTimeout {
 		r.fail("SHUTDOWN_TIMEOUT", "must be greater than JOB_TIMEOUT")
 	}
+	if cfg.RabbitMQURI == "" {
+		r.fail("RABBITMQ_URI", "is required")
+	}
+	if cfg.PublishConfirmTimeout <= 0 {
+		r.fail("PUBLISH_CONFIRM_TIMEOUT", "must be > 0")
+	}
+	if cfg.S3Bucket == "" {
+		r.fail("S3_BUCKET", "is required")
+	}
+	if cfg.S3PartSize < 5<<20 {
+		r.fail("S3_PART_SIZE_BYTES", "must be >= 5242880 (S3 minimum part size)")
+	}
+	if cfg.S3UploadConcurrency < 1 {
+		r.fail("S3_UPLOAD_CONCURRENCY", "must be >= 1")
+	}
 	if strings.TrimSpace(cfg.WorkDir) == "" {
 		r.fail("WORK_DIR", "must not be empty")
 	}
@@ -87,6 +122,18 @@ func (r *reader) str(key, def string) string {
 		return v
 	}
 	return def
+}
+
+func (r *reader) bool(key string, def bool) bool {
+	v := r.str(key, "")
+	if v == "" {
+		return def
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		r.fail(key, fmt.Sprintf("invalid boolean %q", v))
+	}
+	return b
 }
 
 func (r *reader) int(key string, def int) int {

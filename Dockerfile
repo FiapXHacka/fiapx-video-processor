@@ -10,7 +10,7 @@ COPY internal ./internal
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/worker ./cmd/worker
 
 # ---- runtime: only ffmpeg + the binary, non-root ----
-FROM alpine:3.22
+FROM alpine:3.25
 RUN apk add --no-cache ffmpeg ca-certificates \
  && addgroup -S -g 10001 app \
  && adduser -S -D -H -u 10001 -G app app \
