@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/FiapXHacka/fiapx-video-processor/internal/adapter/rabbitmq"
 	"github.com/FiapXHacka/fiapx-video-processor/internal/adapter/s3store"
 	"github.com/FiapXHacka/fiapx-video-processor/internal/config"
 	"github.com/FiapXHacka/fiapx-video-processor/internal/health"
@@ -58,9 +59,24 @@ func run() error {
 	}
 	checks.Add("storage", storage.Check)
 
-	// Still to wire, each in its own issue: #5 AMQP publisher (core.EventPublisher) and #2 the AMQP
-	// consumer that calls core.NewService(...).Process for each video.uploaded with storage,
-	// ffmpeg.Extractor, ffmpeg.Probe and archive.Zip.
+	publisher, err := rabbitmq.NewPublisher(rabbitmq.PublisherConfig{
+		URI:            cfg.RabbitMQURI,
+		Bucket:         cfg.S3Bucket,
+		ConfirmTimeout: cfg.PublishConfirmTimeout,
+		ConnectionName: "video-processor-publisher",
+	}, log)
+	if err != nil {
+		return fmt.Errorf("creating event publisher: %w", err)
+	}
+	defer func() {
+		if err := publisher.Close(); err != nil {
+			log.Warn("closing the publisher", "error", err)
+		}
+	}()
+	checks.Add("broker", publisher.Check)
+
+	// Still to wire (#2): the AMQP consumer that calls core.NewService(...).Process for each
+	// video.uploaded with storage, publisher, ffmpeg.Extractor, ffmpeg.Probe and archive.Zip.
 
 	log.Info("video-processor started",
 		"health_addr", cfg.HealthAddr, "concurrency", cfg.Concurrency, "fps", cfg.FramesPerSecond)

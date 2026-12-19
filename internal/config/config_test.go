@@ -7,14 +7,17 @@ import (
 	"time"
 )
 
-// env returns a getenv with S3_BUCKET set (it is required), unless the map overrides it.
+// env returns a getenv with the required variables set, unless the map overrides them.
 func env(m map[string]string) func(string) string {
 	return func(k string) string {
 		if v, ok := m[k]; ok {
 			return v
 		}
-		if k == "S3_BUCKET" {
+		switch k {
+		case "S3_BUCKET":
 			return "fiapx-videos"
+		case "RABBITMQ_URI":
+			return "amqp://guest:guest@localhost:5672/"
 		}
 		return ""
 	}
@@ -31,6 +34,7 @@ func TestLoad_Defaults(t *testing.T) {
 		FFmpegThreads: 1, FFmpegTimeout: 15 * time.Minute, JobTimeout: 25 * time.Minute,
 		HealthAddr: ":8080", ShutdownTimeout: 26 * time.Minute, LogLevel: slog.LevelInfo,
 		S3Bucket: "fiapx-videos", S3PartSize: 16 << 20, S3UploadConcurrency: 4,
+		RabbitMQURI: "amqp://guest:guest@localhost:5672/", PublishConfirmTimeout: 10 * time.Second,
 	}
 	if cfg != want {
 		t.Fatalf("Load() = %+v, want %+v", cfg, want)
@@ -104,10 +108,12 @@ func TestLoad_ObjectStorage(t *testing.T) {
 
 func TestLoad_RejectsInvalidObjectStorage(t *testing.T) {
 	tests := map[string]map[string]string{
-		"S3_BUCKET":             {"S3_BUCKET": ""},
-		"S3_PART_SIZE_BYTES":    {"S3_PART_SIZE_BYTES": "1048576"},
-		"S3_UPLOAD_CONCURRENCY": {"S3_UPLOAD_CONCURRENCY": "0"},
-		"S3_FORCE_PATH_STYLE":   {"S3_FORCE_PATH_STYLE": "maybe"},
+		"S3_BUCKET":               {"S3_BUCKET": ""},
+		"S3_PART_SIZE_BYTES":      {"S3_PART_SIZE_BYTES": "1048576"},
+		"S3_UPLOAD_CONCURRENCY":   {"S3_UPLOAD_CONCURRENCY": "0"},
+		"S3_FORCE_PATH_STYLE":     {"S3_FORCE_PATH_STYLE": "maybe"},
+		"RABBITMQ_URI":            {"RABBITMQ_URI": ""},
+		"PUBLISH_CONFIRM_TIMEOUT": {"PUBLISH_CONFIRM_TIMEOUT": "0s"},
 	}
 	for key, vars := range tests {
 		t.Run(key, func(t *testing.T) {
