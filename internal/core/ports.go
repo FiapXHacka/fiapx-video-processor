@@ -10,6 +10,9 @@ import (
 // killed, disk full). The service treats it as transient; any other adapter error means the content is bad.
 var ErrInfrastructure = errors.New("infrastructure failure")
 
+// ErrObjectNotFound is wrapped by Storage when the requested object does not exist.
+var ErrObjectNotFound = errors.New("object not found")
+
 // ObjectInfo is what the use case needs to know about an object that already exists.
 type ObjectInfo struct {
 	SizeBytes int64
@@ -18,7 +21,7 @@ type ObjectInfo struct {
 
 // Storage is the object store holding uploaded videos and generated zips (S3; RustFS locally).
 type Storage interface {
-	// Download copies the object at key to the local file dst.
+	// Download copies the object at key to the local file dst. A missing object wraps ErrObjectNotFound.
 	Download(ctx context.Context, key, dst string) error
 	// Stat returns found=false (and no error) when the object does not exist.
 	Stat(ctx context.Context, key string) (info ObjectInfo, found bool, err error)
