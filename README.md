@@ -38,7 +38,7 @@ internal/adapter/
   ffmpeg/              Extractor e Probe (binários ffmpeg/ffprobe)
   archive/             Zip em streaming
   s3store/            core.Storage: download em ranges paralelos e upload multipart em streaming (S3 / RustFS)
-  rabbitmq/            consumer de video.uploaded (N canais, prefetch 1, ack manual) e publisher com confirms e mandatory
+  rabbitmq/            consumer de video.uploaded (N canais, prefetch 1, ack manual) e da DLQ; publisher com confirms e mandatory
 internal/config/       variáveis de ambiente
 internal/health/       /health/live e /health/ready
 ```
@@ -48,12 +48,28 @@ O núcleo decide o destino da mensagem:
 | Retorno de `Process` | Significado | Ação do consumer |
 |---|---|---|
 | `nil` | resultado (`processed` ou `failed`) publicado e confirmado | ack |
-| `ErrMalformedJob` | mensagem sem ids válidos, não há a quem reportar | `reject(requeue=false)` → DLQ, para não perder o evento |
-| outro erro | transitório (S3, broker, disco cheio, ffmpeg morto ou ausente) | `reject(requeue=false)` → DLQ (ADR-0007). O retry em processo por operação (ADR-0018) entra no #6 |
+| `ErrMalformedJob` | mensagem sem ids válidos, não há a quem reportar | `reject(requeue=false)` → DLQ, que registra no log e descarta |
+| outro erro | transitório que esgotou os retries (S3, broker) ou falha de infraestrutura do ffmpeg (ausente, morto por OOM, disco cheio) | `reject(requeue=false)` → DLQ (ADR-0007) |
 | `context.Canceled` | conexão perdida no meio do vídeo | o broker reentrega sozinho (gasta uma entrega do `x-delivery-limit`) |
 
 Antes de chegar ao núcleo, o consumer descarta (ack + log) envelopes sem `id` ou de outro `type` e manda para a DLQ
 corpos que não decodificam (regra 5 de `04-mensageria.md`).
+
+### Retry e DLQ (#6)
+
+- **Retry em processo por operação** (ADR-0018): `Stat`, download, upload e cada publicação são repetidos depois de
+  5 s, 15 s, 30 s, 60 s, 120 s e 120 s (±20% de jitter, ~6 min). Só a operação que falhou é repetida: um upload que falha
+  não roda o ffmpeg de novo. Objeto inexistente (`INVALID_VIDEO`) e falhas do ffmpeg não são repetidos. O cancelamento
+  (conexão perdida, `JOB_TIMEOUT`) interrompe a espera.
+- **Nunca `nack(requeue=true)` para falha** (ADR-0007): esgotou, `reject` → `video-processor.video-uploaded.dlq`.
+- **Consumidor da DLQ:** um canal extra na mesma conexão consome a DLQ e chama `GiveUp`. Se o zip já existe no S3 (o
+  vídeo deu certo, mas o ack se perdeu), publica `video.processed`; senão publica `video.processing-failed` com
+  `MAX_ATTEMPTS_EXCEEDED`, e o usuário recebe o e-mail de falha. Mensagens sem ids válidos ou que não decodificam vão para
+  o log (nível `error`, com o corpo) e são descartadas, porque não há a quem reportar e mantê-las travaria o consumidor.
+  Falha transitória no `GiveUp` (já com retry) devolve a mensagem para a DLQ.
+- **`attempt` no evento de falha:** a DLQ não preserva o `x-delivery-count` original (no RabbitMQ 4.2.9 toda mensagem
+  rejeitada chega com `x-delivery-count=1`). Só o motivo do `x-death` é confiável: `delivery_limit` → `attempt=4`
+  (limite 3 + 1); `rejected` → `attempt` omitido (é opcional no contrato).
 
 **Shutdown (SIGTERM):** o consumer cancela as assinaturas (nenhuma mensagem nova), espera os vídeos em andamento
 terminarem (cada um limitado pelo `JOB_TIMEOUT`), faz o ack e só então fecha a conexão. Assim o vídeo não volta para a

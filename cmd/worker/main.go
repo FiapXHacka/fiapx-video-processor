@@ -92,6 +92,7 @@ func run() error {
 		MaxSizeBytes:       cfg.MaxVideoSizeBytes,
 		MaxFPS:             cfg.MaxFPS,
 		MediaTimeout:       cfg.FFmpegTimeout,
+		RetryDelays:        core.DefaultRetryDelays,
 	}, log)
 
 	consumer, err := rabbitmq.NewConsumer(rabbitmq.ConsumerConfig{

@@ -19,6 +19,9 @@ type Limits struct {
 	MaxSizeBytes       int64         // 0 disables the check
 	MaxFPS             float64       // higher rates in the message are lowered to this; 0 disables the cap
 	MediaTimeout       time.Duration // ffprobe + ffmpeg of one video; 0 disables it
+	// RetryDelays are the waits between the attempts of one storage or broker operation (DefaultRetryDelays in
+	// production); nil means a single attempt. Each wait gets ±20% of jitter.
+	RetryDelays []time.Duration
 }
 
 // Deps groups the ports the service needs.
@@ -49,8 +52,8 @@ func NewService(deps Deps, workDir string, limits Limits, log *slog.Logger) *Ser
 //   - nil: the outcome (processed or failed) was published, ack the message.
 //   - ErrMalformedJob: nothing can be reported, reject to the DLQ so the event is not lost.
 //   - context.Canceled: the job was interrupted (connection lost), the broker redelivers it.
-//   - any other error: transient (storage, broker, disk, killed process), do NOT ack: the consumer retries in
-//     process and finally rejects the message to the DLQ (ADR-0007).
+//   - any other error: transient (storage, broker, disk, killed process) and already retried in process (see
+//     Limits.RetryDelays): the consumer rejects the message to the DLQ, whose consumer calls GiveUp (ADR-0007).
 func (s *Service) Process(ctx context.Context, job Job) error {
 	if err := job.Validate(); err != nil {
 		return err
@@ -63,16 +66,12 @@ func (s *Service) Process(ctx context.Context, job Job) error {
 			fmt.Sprintf("o vídeo tem %d bytes; o limite é %d", job.SizeBytes, s.limits.MaxSizeBytes), nil))
 	}
 
-	existing, found, err := s.deps.Storage.Stat(ctx, key)
-	if err != nil {
-		return fmt.Errorf("checking existing result: %w", err)
-	}
-	if found {
-		if result, ok := reusedResult(key, existing); ok {
-			log.Info("result already in storage, republishing processed event")
-			return s.deps.Publisher.Processed(ctx, job, result)
+	if result, found, err := s.existingResult(ctx, log, key); err != nil || found {
+		if err != nil {
+			return err
 		}
-		log.Warn("result in storage has no valid frame count, processing again")
+		log.Info("result already in storage, republishing processed event")
+		return s.publishProcessed(ctx, log, job, result)
 	}
 
 	if s.limits.MaxFPS > 0 && job.FPS > s.limits.MaxFPS {
@@ -80,11 +79,13 @@ func (s *Service) Process(ctx context.Context, job Job) error {
 		job.FPS = s.limits.MaxFPS
 	}
 
-	if err := s.deps.Publisher.ProcessingStarted(ctx, job); err != nil {
+	if err := s.retry(ctx, log, "publish processing-started", func() error {
+		return s.deps.Publisher.ProcessingStarted(ctx, job)
+	}, nil); err != nil {
 		return fmt.Errorf("publishing processing-started: %w", err)
 	}
 
-	result, err := s.run(ctx, job, key)
+	result, err := s.run(ctx, log, job, key)
 	var failure *ProcessingError
 	switch {
 	case errors.As(err, &failure):
@@ -94,15 +95,68 @@ func (s *Service) Process(ctx context.Context, job Job) error {
 		return err
 	}
 
-	if err := s.deps.Publisher.Processed(ctx, job, result); err != nil {
-		return fmt.Errorf("publishing processed: %w", err)
+	if err := s.publishProcessed(ctx, log, job, result); err != nil {
+		return err
 	}
 	log.Info("video processed", "frames", result.FrameCount, "bytes", result.SizeBytes,
 		"duration_ms", result.ProcessingTime.Milliseconds())
 	return nil
 }
 
-func (s *Service) run(ctx context.Context, job Job, key string) (Result, error) {
+// GiveUp reports a job that exhausted its attempts (consumed from the DLQ): video.processed when the zip is already
+// in storage (it succeeded, but the ack was lost), video.processing-failed with MAX_ATTEMPTS_EXCEEDED otherwise.
+// ErrMalformedJob means there is nothing to report; any other error is transient.
+func (s *Service) GiveUp(ctx context.Context, job Job) error {
+	if err := job.Validate(); err != nil {
+		return err
+	}
+	log := s.log.With("video_id", job.VideoID, "user_id", job.UserID)
+	key := ResultKey(job.UserID, job.VideoID)
+
+	result, found, err := s.existingResult(ctx, log, key)
+	if err != nil {
+		return err
+	}
+	if found {
+		log.Info("dead-lettered video has a result in storage, publishing processed")
+		return s.publishProcessed(ctx, log, job, result)
+	}
+	return s.reportFailure(ctx, log, job, permanent(ErrMaxAttempts,
+		"não foi possível processar o vídeo depois de várias tentativas", nil))
+}
+
+// existingResult looks for the zip of a previous delivery. A zip without a valid frame count is ignored.
+func (s *Service) existingResult(ctx context.Context, log *slog.Logger, key string) (Result, bool, error) {
+	var existing ObjectInfo
+	var found bool
+	err := s.retry(ctx, log, "check existing result", func() error {
+		var err error
+		existing, found, err = s.deps.Storage.Stat(ctx, key)
+		return err
+	}, nil)
+	if err != nil {
+		return Result{}, false, fmt.Errorf("checking existing result: %w", err)
+	}
+	if !found {
+		return Result{}, false, nil
+	}
+	result, ok := reusedResult(key, existing)
+	if !ok {
+		log.Warn("result in storage has no valid frame count, ignoring it")
+	}
+	return result, ok, nil
+}
+
+func (s *Service) publishProcessed(ctx context.Context, log *slog.Logger, job Job, result Result) error {
+	if err := s.retry(ctx, log, "publish processed", func() error {
+		return s.deps.Publisher.Processed(ctx, job, result)
+	}, nil); err != nil {
+		return fmt.Errorf("publishing processed: %w", err)
+	}
+	return nil
+}
+
+func (s *Service) run(ctx context.Context, log *slog.Logger, job Job, key string) (Result, error) {
 	start := s.now()
 	// Unique per run: two deliveries of the same video may be processed at the same time in this pod.
 	dir, err := os.MkdirTemp(s.workDir, job.VideoID+"-*")
@@ -112,7 +166,7 @@ func (s *Service) run(ctx context.Context, job Job, key string) (Result, error) 
 	// Always clean up, also on failure: frames of a long video take gigabytes.
 	defer func() {
 		if err := os.RemoveAll(dir); err != nil {
-			s.log.Error("cleaning work dir", "dir", dir, "error", err)
+			log.Error("cleaning work dir", "dir", dir, "error", err)
 		}
 	}()
 
@@ -122,7 +176,10 @@ func (s *Service) run(ctx context.Context, job Job, key string) (Result, error) 
 	}
 
 	source := filepath.Join(dir, "source"+safeExt(job.FileName))
-	if err := s.deps.Storage.Download(ctx, job.SourceKey, source); err != nil {
+	notFound := func(err error) bool { return errors.Is(err, ErrObjectNotFound) }
+	if err := s.retry(ctx, log, "download source", func() error {
+		return s.deps.Storage.Download(ctx, job.SourceKey, source)
+	}, notFound); err != nil {
 		if errors.Is(err, ErrObjectNotFound) {
 			// Removed by the lifecycle rule or never uploaded: retrying cannot fix it.
 			return Result{}, permanent(ErrInvalidVideo, "o arquivo enviado não foi encontrado", err)
@@ -157,9 +214,14 @@ func (s *Service) run(ctx context.Context, job Job, key string) (Result, error) 
 		MetaFrameCount:     strconv.Itoa(len(frames)),
 		MetaSourceDuration: strconv.FormatFloat(info.DurationSeconds, 'f', 3, 64),
 	}
-	size, err := s.deps.Storage.UploadStream(ctx, key, "application/zip", metadata, func(w io.Writer) error {
-		return s.deps.Archiver.Write(w, frames)
-	})
+	var size int64
+	err = s.retry(ctx, log, "upload result", func() error {
+		var err error
+		size, err = s.deps.Storage.UploadStream(ctx, key, "application/zip", metadata, func(w io.Writer) error {
+			return s.deps.Archiver.Write(w, frames)
+		})
+		return err
+	}, nil)
 	if err != nil {
 		return Result{}, fmt.Errorf("uploading result: %w", err)
 	}
@@ -189,7 +251,9 @@ func mediaError(ctx, mediaCtx context.Context, err error, invalidMessage string)
 
 func (s *Service) reportFailure(ctx context.Context, log *slog.Logger, job Job, failure *ProcessingError) error {
 	log.Info("video failed permanently", "error_code", failure.Code, "error", failure)
-	if err := s.deps.Publisher.ProcessingFailed(ctx, job, failure); err != nil {
+	if err := s.retry(ctx, log, "publish processing-failed", func() error {
+		return s.deps.Publisher.ProcessingFailed(ctx, job, failure)
+	}, nil); err != nil {
 		return fmt.Errorf("publishing processing-failed: %w", err)
 	}
 	return nil

@@ -36,13 +36,31 @@ type fakeStorage struct {
 	downloaded  []string
 	uploaded    map[string][]byte
 	uploadMeta  map[string]map[string]string
+	// flaky makes the first n calls of an operation ("stat", "download", "upload") fail; calls counts them all.
+	flaky map[string]int
+	calls map[string]int
+}
+
+var errFlaky = errors.New("temporarily unavailable")
+
+func (f *fakeStorage) call(op string) error {
+	f.calls[op]++
+	if f.flaky[op] > 0 {
+		f.flaky[op]--
+		return errFlaky
+	}
+	return nil
 }
 
 func newFakeStorage() *fakeStorage {
-	return &fakeStorage{existing: map[string]ObjectInfo{}, uploaded: map[string][]byte{}, uploadMeta: map[string]map[string]string{}}
+	return &fakeStorage{existing: map[string]ObjectInfo{}, uploaded: map[string][]byte{}, uploadMeta: map[string]map[string]string{},
+		flaky: map[string]int{}, calls: map[string]int{}}
 }
 
 func (f *fakeStorage) Download(_ context.Context, key, dst string) error {
+	if err := f.call("download"); err != nil {
+		return err
+	}
 	if f.downloadErr != nil {
 		return f.downloadErr
 	}
@@ -51,6 +69,9 @@ func (f *fakeStorage) Download(_ context.Context, key, dst string) error {
 }
 
 func (f *fakeStorage) Stat(_ context.Context, key string) (ObjectInfo, bool, error) {
+	if err := f.call("stat"); err != nil {
+		return ObjectInfo{}, false, err
+	}
 	if f.statErr != nil {
 		return ObjectInfo{}, false, f.statErr
 	}
@@ -59,6 +80,9 @@ func (f *fakeStorage) Stat(_ context.Context, key string) (ObjectInfo, bool, err
 }
 
 func (f *fakeStorage) UploadStream(_ context.Context, key, _ string, meta map[string]string, write func(io.Writer) error) (int64, error) {
+	if err := f.call("upload"); err != nil {
+		return 0, err
+	}
 	if f.uploadErr != nil {
 		return 0, f.uploadErr
 	}
@@ -83,10 +107,12 @@ type fakeExtractor struct {
 	err    error
 	onRun  func(ctx context.Context)
 	gotFPS float64
+	runs   int
 }
 
 func (f *fakeExtractor) Extract(ctx context.Context, _ string, outDir string, fps float64) ([]string, error) {
 	f.gotFPS = fps
+	f.runs++
 	if f.onRun != nil {
 		f.onRun(ctx)
 	}
@@ -123,9 +149,19 @@ type fakePublisher struct {
 	failures  []*ProcessingError
 	processed []Result
 	failOn    string
+	flaky     map[string]int // the first n publishes of an event fail
+	calls     map[string]int
 }
 
 func (f *fakePublisher) record(name string) error {
+	if f.calls == nil {
+		f.calls = map[string]int{}
+	}
+	f.calls[name]++
+	if f.flaky[name] > 0 {
+		f.flaky[name]--
+		return errFlaky
+	}
 	if f.failOn == name {
 		return errors.New("broker unavailable")
 	}

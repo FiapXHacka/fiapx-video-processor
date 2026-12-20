@@ -2,9 +2,11 @@ package rabbitmq
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -73,6 +75,24 @@ func TestDecodeJob(t *testing.T) {
 		})
 	}
 
+	t.Run("attempts of a dead letter come only from a delivery_limit death", func(t *testing.T) {
+		death := func(reason string) amqp.Delivery {
+			return amqp.Delivery{Headers: amqp.Table{
+				"x-delivery-count": int64(1), // what RabbitMQ 4.2.9 sends for any rejected message
+				"x-death":          []any{amqp.Table{"reason": reason, "queue": Queue, "count": int64(1)}},
+			}}
+		}
+		if n := attemptsBeforeDeath(death("delivery_limit")); n != deliveryLimit+1 {
+			t.Errorf("delivery_limit: attempts = %d, want %d", n, deliveryLimit+1)
+		}
+		if n := attemptsBeforeDeath(death("rejected")); n != 0 {
+			t.Errorf("rejected: attempts = %d, want 0 (unknown)", n)
+		}
+		if r := deathReason(amqp.Delivery{}); r != "" {
+			t.Errorf("no x-death: reason = %q", r)
+		}
+	})
+
 	t.Run("delivery count header types", func(t *testing.T) {
 		for _, v := range []any{int64(4), int32(4), 4} {
 			if n := deliveryCount(amqp.Delivery{Headers: amqp.Table{"x-delivery-count": v}}); n != 4 {
@@ -105,10 +125,20 @@ func TestNewConsumer_Validation(t *testing.T) {
 	}
 }
 
-// processorFunc adapts a function to Processor.
+// processorFunc adapts a function to Processor; dead letters are reported successfully (acked).
 type processorFunc func(ctx context.Context, job core.Job) error
 
 func (f processorFunc) Process(ctx context.Context, job core.Job) error { return f(ctx, job) }
+func (processorFunc) GiveUp(context.Context, core.Job) error            { return nil }
+
+// fakeProcessor also controls GiveUp, for the DLQ tests.
+type fakeProcessor struct {
+	process func(ctx context.Context, job core.Job) error
+	giveUp  func(ctx context.Context, job core.Job) error
+}
+
+func (f fakeProcessor) Process(ctx context.Context, job core.Job) error { return f.process(ctx, job) }
+func (f fakeProcessor) GiveUp(ctx context.Context, job core.Job) error  { return f.giveUp(ctx, job) }
 
 type running struct {
 	consumer *Consumer
@@ -117,7 +147,7 @@ type running struct {
 }
 
 // startConsumer runs a consumer until the test ends and waits until it is consuming.
-func startConsumer(t *testing.T, uri string, concurrency int, proc processorFunc) *running {
+func startConsumer(t *testing.T, uri string, concurrency int, proc Processor) *running {
 	t.Helper()
 	c, err := NewConsumer(ConsumerConfig{URI: uri, Concurrency: concurrency, DefaultFPS: 1, JobTimeout: time.Minute}, proc, discard())
 	if err != nil {
@@ -197,7 +227,7 @@ func TestConsumer(t *testing.T) {
 	ctr, uri := startRabbit(t)
 
 	// Declares the topology once, so the broker client can publish and inspect.
-	first := startConsumer(t, uri, 1, func(context.Context, core.Job) error { return nil })
+	first := startConsumer(t, uri, 1, processorFunc(func(context.Context, core.Job) error { return nil }))
 	first.shutdown(t)
 	b := newBroker(t, uri)
 	parent := t
@@ -205,7 +235,7 @@ func TestConsumer(t *testing.T) {
 	t.Run("acks the message after the outcome was published", func(t *testing.T) {
 		b.purge(t)
 		jobs := make(chan core.Job, 1)
-		r := startConsumer(t, uri, 1, func(_ context.Context, job core.Job) error { jobs <- job; return nil })
+		r := startConsumer(t, uri, 1, processorFunc(func(_ context.Context, job core.Job) error { jobs <- job; return nil }))
 
 		b.publish(t, TypeVideoUploaded, uploadedBody)
 
@@ -219,36 +249,51 @@ func TestConsumer(t *testing.T) {
 		}
 	})
 
-	t.Run("a failure goes to the DLQ without being requeued", func(t *testing.T) {
+	t.Run("a failure goes to the DLQ without being requeued and is given up", func(t *testing.T) {
 		b.purge(t)
 		var calls atomic.Int32
-		startConsumer(t, uri, 1, func(context.Context, core.Job) error {
-			calls.Add(1)
-			return errors.New("storage unavailable")
+		givenUp := make(chan core.Job, 1)
+		startConsumer(t, uri, 1, fakeProcessor{
+			process: func(context.Context, core.Job) error {
+				calls.Add(1)
+				return errors.New("storage unavailable")
+			},
+			giveUp: func(_ context.Context, job core.Job) error { givenUp <- job; return nil },
 		})
 
 		b.publish(t, TypeVideoUploaded, uploadedBody)
 
-		eventually(t, "message in the DLQ", func() bool { return b.ready(t, DeadLetterQueue) == 1 })
+		job := receiveJob(t, givenUp)
+		if job.VideoID != videoID || job.Attempt != 0 {
+			t.Fatalf("given up job = %+v, want attempt 0 (unknown after a reject)", job)
+		}
 		if n := calls.Load(); n != 1 {
 			t.Fatalf("processed %d times, want 1 (a reject must not redeliver)", n)
 		}
+		eventually(t, "DLQ drained", func() bool { return b.ready(t, DeadLetterQueue) == 0 })
 	})
 
 	t.Run("invalid messages go to the DLQ and foreign types are dropped", func(t *testing.T) {
 		b.purge(t)
-		var calls atomic.Int32
-		startConsumer(t, uri, 1, func(_ context.Context, job core.Job) error {
-			calls.Add(1)
-			return job.Validate() // what the core does first
+		var calls, givenUp atomic.Int32
+		startConsumer(t, uri, 1, fakeProcessor{
+			process: func(_ context.Context, job core.Job) error {
+				calls.Add(1)
+				return job.Validate() // what the core does first
+			},
+			giveUp: func(_ context.Context, job core.Job) error {
+				givenUp.Add(1)
+				return job.Validate()
+			},
 		})
 
 		b.publish(t, TypeVideoUploaded, `not json`)
 		b.publish(t, TypeVideoUploaded, `{"id":"x","type":"video.uploaded","data":{"videoId":"../etc"}}`)
 		b.publish(t, TypeVideoUploaded, `{"id":"y","type":"video.something-else","data":{}}`)
 
-		eventually(t, "2 messages in the DLQ", func() bool { return b.ready(t, DeadLetterQueue) == 2 })
-		eventually(t, "queue drained", func() bool { return b.ready(t, Queue) == 0 })
+		// Both rejected messages reach the DLQ; they cannot be reported, so its consumer logs and drops them.
+		eventually(t, "the invalid video given up", func() bool { return givenUp.Load() == 1 })
+		eventually(t, "queues drained", func() bool { return b.ready(t, Queue) == 0 && b.ready(t, DeadLetterQueue) == 0 })
 		if n := calls.Load(); n != 1 {
 			t.Fatalf("processor called %d times, want 1 (only the decodable video.uploaded)", n)
 		}
@@ -259,7 +304,7 @@ func TestConsumer(t *testing.T) {
 		started := make(chan struct{})
 		jobs := make(chan core.Job, 1)
 		var calls atomic.Int32
-		startConsumer(t, uri, 1, func(ctx context.Context, job core.Job) error {
+		startConsumer(t, uri, 1, processorFunc(func(ctx context.Context, job core.Job) error {
 			if calls.Add(1) == 1 {
 				close(started)
 				<-ctx.Done() // the consumer must cancel the job when the connection goes away
@@ -267,7 +312,7 @@ func TestConsumer(t *testing.T) {
 			}
 			jobs <- job
 			return nil
-		})
+		}))
 
 		b.publish(t, TypeVideoUploaded, uploadedBody)
 		<-started
@@ -291,7 +336,7 @@ func TestConsumer(t *testing.T) {
 		started := make(chan struct{}, 2)
 		release := make(chan struct{})
 		var finished atomic.Int32
-		r := startConsumer(t, uri, 1, func(ctx context.Context, _ core.Job) error {
+		r := startConsumer(t, uri, 1, processorFunc(func(ctx context.Context, _ core.Job) error {
 			started <- struct{}{}
 			select {
 			case <-release:
@@ -300,7 +345,7 @@ func TestConsumer(t *testing.T) {
 			}
 			finished.Add(1)
 			return nil
-		})
+		}))
 
 		b.publish(t, TypeVideoUploaded, uploadedBody)
 		b.publish(t, TypeVideoUploaded, uploadedBody)
@@ -332,7 +377,7 @@ func TestConsumer(t *testing.T) {
 		inFlight, peak := 0, 0
 		all := make(chan struct{})
 		var processed atomic.Int32
-		startConsumer(t, uri, concurrency, func(context.Context, core.Job) error {
+		startConsumer(t, uri, concurrency, processorFunc(func(context.Context, core.Job) error {
 			mu.Lock()
 			inFlight++
 			peak = max(peak, inFlight)
@@ -349,7 +394,7 @@ func TestConsumer(t *testing.T) {
 			mu.Unlock()
 			processed.Add(1)
 			return nil
-		})
+		}))
 
 		for range concurrency {
 			b.publish(t, TypeVideoUploaded, uploadedBody)
@@ -361,6 +406,96 @@ func TestConsumer(t *testing.T) {
 		if peak != concurrency {
 			t.Fatalf("peak = %d, want %d videos in parallel", peak, concurrency)
 		}
+	})
+
+	t.Run("a video that crashed the worker on every delivery is given up after the delivery limit", func(t *testing.T) {
+		b.purge(t)
+		// A raw consumer plays the crashing worker: every delivery comes back (nack + requeue counts as one).
+		crashes := newBroker(t, uri)
+		if err := crashes.ch.Qos(1, 0, false); err != nil {
+			t.Fatal(err)
+		}
+		deliveries, err := crashes.ch.Consume(Queue, "crashing-worker", false, false, false, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.publish(t, TypeVideoUploaded, uploadedBody)
+		for range deliveryLimit + 1 {
+			select {
+			case d := <-deliveries:
+				_ = d.Nack(false, true)
+			case <-time.After(20 * time.Second):
+				t.Fatal("no delivery")
+			}
+		}
+		eventually(t, "message dead-lettered", func() bool { return b.ready(t, DeadLetterQueue) == 1 })
+
+		givenUp := make(chan core.Job, 1)
+		startConsumer(t, uri, 1, fakeProcessor{
+			process: func(context.Context, core.Job) error { t.Error("the main queue must be empty"); return nil },
+			giveUp:  func(_ context.Context, job core.Job) error { givenUp <- job; return nil },
+		})
+		if job := receiveJob(t, givenUp); job.Attempt != deliveryLimit+1 {
+			t.Fatalf("attempt = %d, want %d deliveries", job.Attempt, deliveryLimit+1)
+		}
+		eventually(t, "DLQ drained", func() bool { return b.ready(t, DeadLetterQueue) == 0 })
+	})
+
+	t.Run("acceptance: a video that always fails ends in the DLQ and is reported as MAX_ATTEMPTS_EXCEEDED", func(t *testing.T) {
+		b.purge(t)
+		events, _ := listen(t, uri, "video.#") // publishes are mandatory: every outcome type must be routable
+		storage := &downloadFailingStorage{}
+		service := core.NewService(core.Deps{Storage: storage, Publisher: newPublisher(t, uri)}, t.TempDir(),
+			core.Limits{RetryDelays: []time.Duration{time.Millisecond, time.Millisecond}}, discard())
+		startConsumer(t, uri, 1, service)
+
+		b.publish(t, TypeVideoUploaded, uploadedBody)
+
+		var types []string
+		var ev CloudEvent[ProcessingFailedData]
+		for ev.Type != TypeProcessingFailed {
+			ev = CloudEvent[ProcessingFailedData]{} // an omitted attempt must not keep the started event's value
+			if err := json.Unmarshal(receive(t, events).Body, &ev); err != nil {
+				t.Fatal(err)
+			}
+			if ev.Type != TypeVideoUploaded { // the input itself also matches video.#
+				types = append(types, ev.Type)
+			}
+		}
+		if strings.Join(types, ",") != TypeProcessingStarted+","+TypeProcessingFailed {
+			t.Fatalf("events = %v, want started then failed", types)
+		}
+		if ev.Data.VideoID != videoID || ev.Data.ErrorCode != core.ErrMaxAttempts || ev.Data.Attempt != 0 {
+			t.Fatalf("event = %+v", ev.Data)
+		}
+		if n := storage.downloads.Load(); n != 3 {
+			t.Errorf("download tried %d times, want 3 (1 + 2 retries, no redelivery)", n)
+		}
+		eventually(t, "queues drained", func() bool { return b.ready(t, Queue) == 0 && b.ready(t, DeadLetterQueue) == 0 })
+	})
+
+	t.Run("a dead letter that cannot be reported yet stays in the DLQ", func(t *testing.T) {
+		b.purge(t)
+		var tries atomic.Int32
+		reported := make(chan core.Job, 1)
+		startConsumer(t, uri, 1, fakeProcessor{
+			process: func(context.Context, core.Job) error { return errors.New("storage unavailable") },
+			giveUp: func(_ context.Context, job core.Job) error {
+				if tries.Add(1) == 1 {
+					return errors.New("broker unavailable")
+				}
+				reported <- job
+				return nil
+			},
+		})
+
+		b.publish(t, TypeVideoUploaded, uploadedBody)
+
+		receiveJob(t, reported)
+		if n := tries.Load(); n != 2 {
+			t.Fatalf("GiveUp called %d times, want 2 (returned to the DLQ once)", n)
+		}
+		eventually(t, "DLQ drained", func() bool { return b.ready(t, DeadLetterQueue) == 0 })
 	})
 }
 
@@ -387,3 +522,19 @@ func eventually(t *testing.T, what string, cond func() bool) {
 }
 
 func discard() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+
+// downloadFailingStorage has no results and can never download: the S3 outage that outlasts every retry.
+type downloadFailingStorage struct{ downloads atomic.Int32 }
+
+func (s *downloadFailingStorage) Download(context.Context, string, string) error {
+	s.downloads.Add(1)
+	return errors.New("s3: service unavailable")
+}
+
+func (*downloadFailingStorage) Stat(context.Context, string) (core.ObjectInfo, bool, error) {
+	return core.ObjectInfo{}, false, nil
+}
+
+func (*downloadFailingStorage) UploadStream(context.Context, string, string, map[string]string, func(io.Writer) error) (int64, error) {
+	return 0, errors.New("not expected")
+}

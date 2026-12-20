@@ -167,3 +167,15 @@ func mustJSON(t *testing.T, v any) []byte {
 	}
 	return b
 }
+
+func TestNewProcessingFailed_UnknownAttemptIsOmitted(t *testing.T) {
+	failure := &core.ProcessingError{Code: core.ErrMaxAttempts, Message: "desistimos"}
+	ev := NewProcessingFailed(core.Job{VideoID: videoID, UserID: userID}, failure, fixedNow)
+	body, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), `"attempt"`) {
+		t.Fatalf("attempt must be omitted when unknown: %s", body)
+	}
+}
