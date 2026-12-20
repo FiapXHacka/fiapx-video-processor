@@ -34,6 +34,7 @@ const (
 // Processor is the use case the consumer drives (core.Service).
 type Processor interface {
 	Process(ctx context.Context, job core.Job) error
+	GiveUp(ctx context.Context, job core.Job) error
 }
 
 // ConsumerConfig configures the consumer.
@@ -49,10 +50,11 @@ type ConsumerConfig struct {
 //
 //   - outcome published (processed or failed): ack.
 //   - unknown type or envelope without id: ack and log (tolerant reader).
-//   - invalid data or transient failure: reject without requeue → DLQ.
+//   - invalid data or transient failure (already retried in process): reject without requeue → DLQ.
 //   - connection lost mid-job: the job is canceled and the broker redelivers the message.
 //
-// On shutdown it stops consuming and lets the videos in progress finish before closing.
+// It also consumes the DLQ (ADR-0007): each dead-lettered video is reported with Processor.GiveUp, so the user
+// learns about it (MAX_ATTEMPTS_EXCEEDED). On shutdown it stops consuming and lets the videos in progress finish.
 type Consumer struct {
 	cfg   ConsumerConfig
 	proc  Processor
@@ -131,33 +133,51 @@ func (c *Consumer) session(ctx context.Context) (connected bool, err error) {
 	defer cancelJobs()
 
 	var wg sync.WaitGroup
-	lost := make(chan error, c.cfg.Concurrency)
-	channels := make([]*amqp.Channel, 0, c.cfg.Concurrency)
-	for i := range c.cfg.Concurrency {
-		ch, deliveries, err := c.consume(conn, consumerTag(c.cfg.ConnectionName, i))
+	type consuming struct {
+		ch  *amqp.Channel
+		tag string
+	}
+	lost := make(chan error, c.cfg.Concurrency+1)
+	channels := make([]consuming, 0, c.cfg.Concurrency+1)
+	start := func(queue, tag string, handle func(context.Context, amqp.Delivery)) error {
+		ch, deliveries, err := c.consume(conn, queue, tag)
 		if err != nil {
-			cancelJobs()
-			_ = conn.Close() // ends the deliveries of the channels already consuming
-			wg.Wait()
-			return false, err
+			return err
 		}
-		channels = append(channels, ch)
+		channels = append(channels, consuming{ch, tag})
 		wg.Go(func() {
 			for d := range deliveries {
-				c.handle(jobsCtx, d)
+				handle(jobsCtx, d)
 			}
-			lost <- fmt.Errorf("channel %d stopped delivering", i)
+			lost <- fmt.Errorf("%s stopped delivering", tag)
 		})
+		return nil
+	}
+	for i := range c.cfg.Concurrency {
+		err = start(Queue, consumerTag(c.cfg.ConnectionName, i), c.handle)
+		if err != nil {
+			break
+		}
+	}
+	if err == nil {
+		// One channel is enough: the DLQ only gets the videos that failed every attempt.
+		err = start(DeadLetterQueue, c.cfg.ConnectionName+"-dlq", c.handleDeadLetter)
+	}
+	if err != nil {
+		cancelJobs()
+		_ = conn.Close() // ends the deliveries of the channels already consuming
+		wg.Wait()
+		return false, err
 	}
 	c.ready.Store(true)
 	defer c.ready.Store(false)
-	c.log.Info("consuming", "queue", Queue, "concurrency", c.cfg.Concurrency)
+	c.log.Info("consuming", "queue", Queue, "concurrency", c.cfg.Concurrency, "dead_letter_queue", DeadLetterQueue)
 
 	select {
 	case <-ctx.Done():
 		c.ready.Store(false)
-		for i, ch := range channels {
-			_ = ch.Cancel(consumerTag(c.cfg.ConnectionName, i), false) // stop new deliveries, keep the current one
+		for _, cc := range channels {
+			_ = cc.ch.Cancel(cc.tag, false) // stop new deliveries, keep the current one
 		}
 		c.log.Info("stopped consuming, waiting for the videos in progress")
 		c.wait(&wg, connClosed, cancelJobs)
@@ -187,7 +207,7 @@ func (c *Consumer) wait(wg *sync.WaitGroup, connClosed <-chan *amqp.Error, cance
 	}
 }
 
-func (c *Consumer) consume(conn *amqp.Connection, tag string) (*amqp.Channel, <-chan amqp.Delivery, error) {
+func (c *Consumer) consume(conn *amqp.Connection, queue, tag string) (*amqp.Channel, <-chan amqp.Delivery, error) {
 	ch, err := conn.Channel()
 	if err != nil {
 		return nil, nil, fmt.Errorf("opening channel: %w", err)
@@ -197,9 +217,9 @@ func (c *Consumer) consume(conn *amqp.Connection, tag string) (*amqp.Channel, <-
 	if err := ch.Qos(1, 0, false); err != nil {
 		return nil, nil, fmt.Errorf("setting prefetch: %w", err)
 	}
-	deliveries, err := ch.Consume(Queue, tag, false, false, false, false, nil)
+	deliveries, err := ch.Consume(queue, tag, false, false, false, false, nil)
 	if err != nil {
-		return nil, nil, fmt.Errorf("consuming %s: %w", Queue, err)
+		return nil, nil, fmt.Errorf("consuming %s: %w", queue, err)
 	}
 	return ch, deliveries, nil
 }
@@ -237,6 +257,39 @@ func (c *Consumer) handle(ctx context.Context, d amqp.Delivery) {
 		// Never nack(requeue=true) for a failure: the redelivery is immediate and burns the delivery limit (ADR-0007).
 		log.Error("processing failed, sending the message to the DLQ", "error", err)
 		c.settle(log, d.Reject(false))
+	}
+}
+
+// handleDeadLetter reports a video whose message reached the DLQ: rejected after the in-process retries, over the
+// delivery limit (the worker crashed on it every time) or unreadable.
+//
+//   - reported (processed or failed): ack.
+//   - unreadable, or without valid ids: ack and log it with the body. Nobody can be told, and keeping it would
+//     block this consumer; the log is the record.
+//   - transient failure: nack with requeue. The DLQ has no consumer competing for it, and GiveUp already retried
+//     in process, so this is not a tight loop.
+func (c *Consumer) handleDeadLetter(ctx context.Context, d amqp.Delivery) {
+	log := c.log.With("message_id", d.MessageId, "queue", DeadLetterQueue, "death_reason", deathReason(d))
+	job, err := decodeJob(d, c.cfg.DefaultFPS)
+	if err == nil {
+		job.Attempt = attemptsBeforeDeath(d)
+		log = log.With("video_id", job.VideoID, "attempts", job.Attempt)
+
+		jobCtx, cancel := context.WithTimeout(ctx, c.cfg.JobTimeout)
+		err = c.proc.GiveUp(jobCtx, job)
+		cancel()
+	}
+
+	switch {
+	case err == nil:
+		log.Info("dead-lettered video reported")
+		c.settle(log, d.Ack(false))
+	case errors.Is(err, errIgnored), errors.Is(err, core.ErrMalformedJob), isDecodeError(err):
+		log.Error("dropping a dead-lettered message that cannot be reported", "error", err, "body", truncate(d.Body, 2048))
+		c.settle(log, d.Ack(false))
+	default:
+		log.Error("could not report the dead-lettered video, returning it to the DLQ", "error", err)
+		c.settle(log, d.Nack(false, true))
 	}
 }
 
@@ -324,7 +377,7 @@ type videoUploadedData struct {
 func decodeJob(d amqp.Delivery, defaultFPS float64) (core.Job, error) {
 	var ev CloudEvent[json.RawMessage]
 	if err := json.Unmarshal(d.Body, &ev); err != nil {
-		return core.Job{}, fmt.Errorf("decoding envelope: %w", err)
+		return core.Job{}, fmt.Errorf("%w: envelope: %w", errDecode, err)
 	}
 	if ev.ID == "" {
 		return core.Job{}, fmt.Errorf("%w: envelope without id", errIgnored)
@@ -334,7 +387,7 @@ func decodeJob(d amqp.Delivery, defaultFPS float64) (core.Job, error) {
 	}
 	var data videoUploadedData
 	if err := json.Unmarshal(ev.Data, &data); err != nil {
-		return core.Job{}, fmt.Errorf("decoding data: %w", err)
+		return core.Job{}, fmt.Errorf("%w: data: %w", errDecode, err)
 	}
 	fps := defaultFPS
 	if data.Options.FPS != nil {
@@ -352,6 +405,47 @@ func decodeJob(d amqp.Delivery, defaultFPS float64) (core.Job, error) {
 		Attempt:     int(deliveryCount(d)) + 1,
 		TraceParent: ev.TraceParent,
 	}, nil
+}
+
+// errDecode marks a body that is not a readable video.uploaded.
+var errDecode = errors.New("decode")
+
+func isDecodeError(err error) bool { return errors.Is(err, errDecode) }
+
+// deathReason is why the broker dead-lettered the message (rejected, delivery_limit, expired...), from x-death.
+func deathReason(d amqp.Delivery) string {
+	if death := firstDeath(d); death != nil {
+		if reason, ok := death["reason"].(string); ok {
+			return reason
+		}
+	}
+	return ""
+}
+
+// attemptsBeforeDeath is how many times the main queue delivered the message, or 0 when unknown. Only over the
+// delivery limit is it known (limit + 1): the DLQ does not keep the original x-delivery-count (RabbitMQ 4.2.9
+// shows x-delivery-count=1 for any rejected message), so a rejected message reports no attempt.
+func attemptsBeforeDeath(d amqp.Delivery) int {
+	if deathReason(d) == "delivery_limit" {
+		return deliveryLimit + 1
+	}
+	return 0
+}
+
+func firstDeath(d amqp.Delivery) amqp.Table {
+	deaths, _ := d.Headers["x-death"].([]any)
+	if len(deaths) == 0 {
+		return nil
+	}
+	death, _ := deaths[0].(amqp.Table)
+	return death
+}
+
+func truncate(b []byte, n int) string {
+	if len(b) <= n {
+		return string(b)
+	}
+	return string(b[:n]) + "…"
 }
 
 // deliveryCount is how many times the quorum queue delivered the message before (0 on the first one).

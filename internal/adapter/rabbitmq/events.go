@@ -130,6 +130,6 @@ func NewProcessingFailed(job core.Job, failure *core.ProcessingError, now time.T
 		UserID:       job.UserID,
 		ErrorCode:    failure.Code,
 		ErrorMessage: failure.Message,
-		Attempt:      attempt(job),
+		Attempt:      max(job.Attempt, 0), // 0 (omitted): unknown, e.g. a dead letter that was rejected
 	})
 }
