@@ -1,0 +1,9 @@
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: rabbitmq-keda-auth
+spec:
+  secretTargetRef:
+    - parameter: host
+      name: video-processor-secrets
+      key: RABBITMQ_URL
