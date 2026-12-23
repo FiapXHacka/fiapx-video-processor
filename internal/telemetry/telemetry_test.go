@@ -2,6 +2,7 @@ package telemetry_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -14,18 +15,47 @@ import (
 	"github.com/FiapXHacka/fiapx-video-processor/internal/telemetry"
 )
 
+func TestSetup_WithoutEndpointIsNoop(t *testing.T) {
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	shutdown, err := telemetry.Setup(context.Background(), "video-processor")
+	if err != nil {
+		t.Fatalf("Setup without endpoint: %v", err)
+	}
+	if err := shutdown(context.Background()); err != nil {
+		t.Fatalf("shutdown noop: %v", err)
+	}
+}
+
+func TestSetup_WithEndpointConfiguresProviders(t *testing.T) {
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4317")
+	t.Setenv("OTEL_SERVICE_NAME", "")
+
+	shutdown, err := telemetry.Setup(context.Background(), "video-processor")
+	if err != nil {
+		t.Fatalf("Setup with endpoint: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_ = shutdown(ctx)
+}
+
 func TestTraceParentRoundTripPreservesTraceID(t *testing.T) {
-	otel.SetTextMapPropagator(nil)
 	exp := tracetest.NewInMemoryExporter()
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
 	otel.SetTracerProvider(tp)
 	defer func() { _ = tp.Shutdown(context.Background()) }()
 
+	// Empty traceparent keeps context unchanged and InjectTraceParent falls back when no span is active.
+	if got := telemetry.InjectTraceParent(telemetry.ExtractTraceContext(context.Background(), ""), "fallback"); got != "fallback" {
+		t.Fatalf("expected fallback, got %q", got)
+	}
+
 	const input = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 	ctx := telemetry.ExtractTraceContext(context.Background(), input)
 	ctx, span := telemetry.StartSpan(ctx, "download")
 	out := telemetry.InjectTraceParent(ctx, "")
-	telemetry.EndSpan(span, nil)
+	telemetry.EndSpan(span, errors.New("simulated failure"))
 
 	if out == "" || out == input {
 		t.Fatalf("expected new child traceparent, got %q", out)
