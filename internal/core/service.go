@@ -51,7 +51,13 @@ func NewService(deps Deps, workDir string, limits Limits, log *slog.Logger) *Ser
 	return &Service{deps: deps, workDir: workDir, limits: limits, log: log, now: time.Now}
 }
 
-// Process handles one job and tells the consumer what to do with the message.
+// Process handles one job and tells the consumer what to do with the message:
+//
+//   - nil: the outcome (processed or failed) was published, ack the message.
+//   - ErrMalformedJob: nothing can be reported, reject to the DLQ so the event is not lost.
+//   - context.Canceled: the job was interrupted (connection lost), the broker redelivers it.
+//   - any other error: transient (storage, broker, disk, killed process) and already retried in process (see
+//     Limits.RetryDelays): the consumer rejects the message to the DLQ, whose consumer calls GiveUp (ADR-0007).
 func (s *Service) Process(ctx context.Context, job Job) error {
 	if err := job.Validate(); err != nil {
 		return err
@@ -116,7 +122,9 @@ func (s *Service) Process(ctx context.Context, job Job) error {
 	return nil
 }
 
-// GiveUp reports a job that exhausted its attempts (consumed from the DLQ).
+// GiveUp reports a job that exhausted its attempts (consumed from the DLQ): video.processed when the zip is already
+// in storage (it succeeded, but the ack was lost), video.processing-failed with MAX_ATTEMPTS_EXCEEDED otherwise.
+// ErrMalformedJob means there is nothing to report; any other error is transient.
 func (s *Service) GiveUp(ctx context.Context, job Job) error {
 	if err := job.Validate(); err != nil {
 		return err
@@ -148,6 +156,7 @@ func (s *Service) GiveUp(ctx context.Context, job Job) error {
 	return giveUpErr
 }
 
+// existingResult looks for the zip of a previous delivery. A zip without a valid frame count is ignored.
 func (s *Service) existingResult(ctx context.Context, log *slog.Logger, key string) (Result, bool, error) {
 	var existing ObjectInfo
 	var found bool
@@ -198,10 +207,12 @@ func (s *Service) publishProcessed(ctx context.Context, log *slog.Logger, job Jo
 func (s *Service) run(ctx context.Context, log *slog.Logger, job Job, key string) (Result, error) {
 	start := s.now()
 
+	// Unique per run: two deliveries of the same video may be processed at the same time in this pod.
 	dir, err := os.MkdirTemp(s.workDir, job.VideoID+"-*")
 	if err != nil {
 		return Result{}, fmt.Errorf("creating work dir: %w", err)
 	}
+	// Always clean up, also on failure: frames of a long video take gigabytes.
 	defer func() {
 		if err := os.RemoveAll(dir); err != nil {
 			log.Error("cleaning work dir", "dir", dir, "error", err)
@@ -222,6 +233,7 @@ func (s *Service) run(ctx context.Context, log *slog.Logger, job Job, key string
 	telemetry.EndSpan(dlSpan, err)
 	if err != nil {
 		if errors.Is(err, ErrObjectNotFound) {
+			// Removed by the lifecycle rule or never uploaded: retrying cannot fix it.
 			return Result{}, permanent(ErrInvalidVideo, "o arquivo enviado não foi encontrado", err)
 		}
 		return Result{}, fmt.Errorf("downloading source: %w", err)
@@ -281,6 +293,7 @@ func (s *Service) run(ctx context.Context, log *slog.Logger, job Job, key string
 	}, nil
 }
 
+// mediaError decides whose fault a probe/extraction failure is (ADR-0018). ctx is the job, mediaCtx adds MediaTimeout.
 func mediaError(ctx, mediaCtx context.Context, err error, invalidMessage string) error {
 	switch {
 	case ctx.Err() != nil:
@@ -295,7 +308,6 @@ func mediaError(ctx, mediaCtx context.Context, err error, invalidMessage string)
 }
 
 func (s *Service) reportFailure(ctx context.Context, log *slog.Logger, job Job, failure *ProcessingError) error {
-	telemetry.RecordFailed(ctx, string(failure.Code))
 	log.Info("video failed permanently", "error_code", failure.Code, "error", failure)
 	pubCtx, span := telemetry.StartSpan(ctx, "publish", attribute.String("event.type", "video.processing-failed"))
 	job.TraceParent = telemetry.InjectTraceParent(pubCtx, job.TraceParent)
@@ -306,9 +318,11 @@ func (s *Service) reportFailure(ctx context.Context, log *slog.Logger, job Job, 
 	if err != nil {
 		return fmt.Errorf("publishing processing-failed: %w", err)
 	}
+	telemetry.RecordFailed(ctx, string(failure.Code))
 	return nil
 }
 
+// reusedResult returns false without a valid frame count: the event contract requires frameCount >= 1.
 func reusedResult(key string, info ObjectInfo) (Result, bool) {
 	frames, err := strconv.Atoi(info.Metadata[MetaFrameCount])
 	if err != nil || frames < 1 {
@@ -318,6 +332,7 @@ func reusedResult(key string, info ObjectInfo) (Result, bool) {
 	return Result{FrameCount: frames, DurationSeconds: duration, ResultKey: key, SizeBytes: info.SizeBytes, Reused: true}, true
 }
 
+// safeExt keeps the extension as a hint for ffmpeg, but never lets user input shape the path.
 func safeExt(fileName string) string {
 	ext := strings.ToLower(filepath.Ext(fileName))
 	if len(ext) < 2 || len(ext) > 6 {
