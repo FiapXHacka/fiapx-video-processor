@@ -20,6 +20,7 @@ import (
 	"github.com/FiapXHacka/fiapx-video-processor/internal/config"
 	"github.com/FiapXHacka/fiapx-video-processor/internal/core"
 	"github.com/FiapXHacka/fiapx-video-processor/internal/health"
+	"github.com/FiapXHacka/fiapx-video-processor/internal/telemetry"
 )
 
 func main() {
@@ -40,6 +41,18 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	shutdownTelemetry, err := telemetry.Setup(ctx, "video-processor")
+	if err != nil {
+		return fmt.Errorf("setting up telemetry: %w", err)
+	}
+	defer func() {
+		otelCtx, cancelOtel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancelOtel()
+		if err := shutdownTelemetry(otelCtx); err != nil {
+			log.Warn("shutting down telemetry", "error", err)
+		}
+	}()
 
 	checks := health.NewRegistry(2 * time.Second)
 	srv := &http.Server{Addr: cfg.HealthAddr, Handler: checks.Handler(), ReadHeaderTimeout: 5 * time.Second}
