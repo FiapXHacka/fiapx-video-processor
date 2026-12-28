@@ -7,3 +7,9 @@ spec:
     spec:
       nodeSelector:
         workload: processing
+      # The processing node group is tainted workload=processing:NoSchedule (fiapx-infra-k8s).
+      tolerations:
+        - key: workload
+          operator: Equal
+          value: processing
+          effect: NoSchedule

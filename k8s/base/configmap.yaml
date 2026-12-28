@@ -7,6 +7,3 @@ data:
   WORK_DIR: "/work"
   WORKER_CONCURRENCY: "2"
   OTEL_SERVICE_NAME: "video-processor"
-  RABBITMQ_EXCHANGE: "fiapx.events"
-  RABBITMQ_DLX: "fiapx.dlx"
-  RABBITMQ_QUEUE: "video-processor.video-uploaded"

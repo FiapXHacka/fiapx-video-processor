@@ -3,7 +3,9 @@ kind: PodDisruptionBudget
 metadata:
   name: video-processor
 spec:
-  minAvailable: 1
+  # KEDA can keep a single replica; minAvailable: 1 would block every node drain. The worker finishes the
+  # current video on SIGTERM (terminationGracePeriodSeconds), so evicting one pod at a time is safe.
+  maxUnavailable: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: video-processor

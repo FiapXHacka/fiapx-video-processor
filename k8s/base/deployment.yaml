@@ -49,11 +49,12 @@ spec:
             requests:
               cpu: "1"
               memory: 512Mi
-              ephemeral-storage: 4Gi
+              # Two videos at a time (WORKER_CONCURRENCY): up to 500 MB each plus ~1200 PNG frames (2 fps x 10 min).
+              ephemeral-storage: 8Gi
             limits:
               cpu: "2"
               memory: 1Gi
-              ephemeral-storage: 8Gi
+              ephemeral-storage: 16Gi
           livenessProbe:
             httpGet:
               path: /health/live

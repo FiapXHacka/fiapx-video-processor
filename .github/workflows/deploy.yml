@@ -1,7 +1,9 @@
 name: Deploy
 
 on:
-  push:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
     branches: [main]
   workflow_dispatch:
 
@@ -13,12 +15,13 @@ concurrency:
 
 env:
   AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
-  ECR_REPOSITORY: fiapx-video-processor
-  EKS_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME || 'fiapx-eks' }}
+  ECR_REPOSITORY: fiapx/video-processor
+  EKS_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME || 'fiapx' }}
 
 jobs:
   deploy:
     name: Scan, push to ECR & deploy to EKS
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository) }}
     runs-on: ubuntu-latest
     environment: aws
     permissions:
@@ -26,6 +29,9 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Build the commit that passed CI, not whatever main points to now.
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
@@ -44,25 +50,29 @@ jobs:
         with:
           context: .
           load: true
-          tags: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+          tags: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.event.workflow_run.head_sha || github.sha }}
           cache-from: type=gha
 
       - name: Scan image with Trivy (fail on CRITICAL)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+          image-ref: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.event.workflow_run.head_sha || github.sha }}
           format: table
           exit-code: "1"
           ignore-unfixed: true
           severity: CRITICAL
 
-      - name: Push image to ECR
+      - name: Push image to ECR (skip if immutable tag already exists)
         env:
           ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
-          IMAGE_TAG: ${{ github.sha }}
+          IMAGE_TAG: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
           IMAGE="${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}"
-          docker push "$IMAGE"
+          if aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids "imageTag=${IMAGE_TAG}" --region "$AWS_REGION" >/dev/null 2>&1; then
+            echo "Image ${IMAGE} already exists in ECR; skipping push."
+          else
+            docker push "$IMAGE"
+          fi
 
       - name: Update kubeconfig
         run: aws eks update-kubeconfig --name "$EKS_CLUSTER_NAME" --region "$AWS_REGION"
@@ -70,10 +80,15 @@ jobs:
       - name: Deploy with Kustomize
         env:
           ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
-          IMAGE_TAG: ${{ github.sha }}
+          IMAGE_TAG: ${{ github.event.workflow_run.head_sha || github.sha }}
+          IRSA_ROLE_ARN: ${{ vars.IRSA_ROLE_ARN }}
         run: |
           IMAGE="${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}"
           cd k8s/overlays/aws
           kustomize edit set image fiapx-video-processor="$IMAGE"
+          if [ -n "$IRSA_ROLE_ARN" ]; then
+            kustomize edit add patch --kind ServiceAccount --name video-processor \
+              --patch "[{\"op\":\"add\",\"path\":\"/metadata/annotations\",\"value\":{\"eks.amazonaws.com/role-arn\":\"${IRSA_ROLE_ARN}\"}}]"
+          fi
           kubectl apply -k .
-          kubectl -n fiapx rollout status deployment/video-processor --timeout=180s
+          kubectl -n fiapx rollout status deployment/video-processor --timeout=300s

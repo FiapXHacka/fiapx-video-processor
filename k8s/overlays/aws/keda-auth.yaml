@@ -6,4 +6,4 @@ spec:
   secretTargetRef:
     - parameter: host
       name: video-processor-secrets
-      key: RABBITMQ_URL
+      key: RABBITMQ_URI

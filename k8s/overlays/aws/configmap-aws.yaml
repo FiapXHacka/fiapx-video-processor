@@ -3,5 +3,7 @@ kind: ConfigMap
 metadata:
   name: video-processor-config
 data:
-  S3_USE_PATH_STYLE: "false"
+  # Bucket created by fiapx-infra-db (fiapx-videos-<environment>); access through IRSA.
+  S3_BUCKET: "fiapx-videos-dev"
+  AWS_REGION: "us-east-1"
   OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector.observability.svc.cluster.local:4317"
