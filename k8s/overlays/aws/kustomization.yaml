@@ -1,0 +1,14 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: fiapx
+
+resources:
+  - ../../base
+  - externalsecret.yaml
+  - keda-auth.yaml
+
+# The IRSA role annotation (S3 access) is added by the deploy workflow (vars.IRSA_ROLE_ARN): Kustomize does not expand variables.
+patches:
+  - path: deployment-nodegroup.yaml
+  - path: configmap-aws.yaml
