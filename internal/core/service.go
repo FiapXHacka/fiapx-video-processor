@@ -71,7 +71,7 @@ func (s *Service) Process(ctx context.Context, job Job) error {
 	defer func() { telemetry.EndSpan(rootSpan, procErr) }()
 
 	job.TraceParent = telemetry.InjectTraceParent(ctx, job.TraceParent)
-	log := s.log.With("video_id", job.VideoID, "user_id", job.UserID, "attempt", job.Attempt)
+	log := s.log.With("video_id", job.VideoID, "user_id", job.UserID, "attempt", job.Attempt).With(telemetry.LogAttrs(ctx)...)
 	key := ResultKey(job.UserID, job.VideoID)
 
 	if s.limits.MaxSizeBytes > 0 && job.SizeBytes > s.limits.MaxSizeBytes {
@@ -138,7 +138,7 @@ func (s *Service) GiveUp(ctx context.Context, job Job) error {
 	defer func() { telemetry.EndSpan(span, giveUpErr) }()
 
 	job.TraceParent = telemetry.InjectTraceParent(ctx, job.TraceParent)
-	log := s.log.With("video_id", job.VideoID, "user_id", job.UserID)
+	log := s.log.With("video_id", job.VideoID, "user_id", job.UserID).With(telemetry.LogAttrs(ctx)...)
 	key := ResultKey(job.UserID, job.VideoID)
 
 	result, found, err := s.existingResult(ctx, log, key)
