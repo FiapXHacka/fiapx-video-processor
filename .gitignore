@@ -6,3 +6,6 @@ coverage.html
 .idea/
 .vscode/
 .DS_Store
+coverage-pr.out
+coverage.xml
+code-coverage-results.md
