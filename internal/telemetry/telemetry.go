@@ -118,6 +118,16 @@ func InjectTraceParent(ctx context.Context, fallback string) string {
 	return fallback
 }
 
+// LogAttrs returns the trace_id and span_id of the active span as slog key-value pairs, or nothing when ctx has no
+// valid span. The worker logs JSON to stdout; the Collector reads trace_id to link each log line to its trace.
+func LogAttrs(ctx context.Context) []any {
+	sc := trace.SpanContextFromContext(ctx)
+	if !sc.IsValid() {
+		return nil
+	}
+	return []any{"trace_id", sc.TraceID().String(), "span_id", sc.SpanID().String()}
+}
+
 // StartSpan starts a child span with optional attributes.
 func StartSpan(ctx context.Context, name string, attrs ...attribute.KeyValue) (context.Context, trace.Span) {
 	return Tracer().Start(ctx, name, trace.WithAttributes(attrs...))

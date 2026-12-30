@@ -97,3 +97,28 @@ func TestBusinessMetricsAreRecorded(t *testing.T) {
 		}
 	}
 }
+
+func TestLogAttrsCarryTheActiveTrace(t *testing.T) {
+	tp := sdktrace.NewTracerProvider()
+	otel.SetTracerProvider(tp)
+	defer func() { _ = tp.Shutdown(context.Background()) }()
+
+	if attrs := telemetry.LogAttrs(context.Background()); attrs != nil {
+		t.Fatalf("expected no attributes without a span, got %v", attrs)
+	}
+
+	ctx := telemetry.ExtractTraceContext(context.Background(), "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	ctx, span := telemetry.StartSpan(ctx, "process video")
+	defer span.End()
+
+	attrs := telemetry.LogAttrs(ctx)
+	want := []any{"trace_id", "4bf92f3577b34da6a3ce929d0e0e4736", "span_id", span.SpanContext().SpanID().String()}
+	if len(attrs) != len(want) {
+		t.Fatalf("expected %v, got %v", want, attrs)
+	}
+	for i := range want {
+		if attrs[i] != want[i] {
+			t.Fatalf("expected %v, got %v", want, attrs)
+		}
+	}
+}
