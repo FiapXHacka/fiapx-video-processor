@@ -7,6 +7,8 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -246,6 +248,37 @@ func TestNewWithClient_Validation(t *testing.T) {
 	}
 	if s.partSize != DefaultPartSize || s.concurrency != DefaultConcurrency {
 		t.Errorf("defaults not applied: part %d, concurrency %d", s.partSize, s.concurrency)
+	}
+}
+
+func TestCheck_ListsOnlyUploadsPrefix(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet ||
+			r.URL.Query().Get("list-type") != "2" ||
+			r.URL.Query().Get("prefix") != "uploads/" ||
+			r.URL.Query().Get("max-keys") != "1" {
+			http.Error(w, "unexpected ListObjectsV2 request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = io.WriteString(w, `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>`+bucket+`</Name><Prefix>uploads/</Prefix><KeyCount>0</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>`)
+	}))
+	defer server.Close()
+
+	client := s3.New(s3.Options{
+		Region:                     "us-east-1",
+		BaseEndpoint:               aws.String(server.URL),
+		UsePathStyle:               true,
+		Credentials:                credentials.NewStaticCredentialsProvider(accessKey, secretKey, ""),
+		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
+		ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,
+	})
+	store, err := NewWithClient(client, Config{Bucket: bucket})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Check(context.Background()); err != nil {
+		t.Fatalf("Check() error = %v", err)
 	}
 }
 
