@@ -177,9 +177,13 @@ func (s *Storage) UploadStream(ctx context.Context, key, contentType string, met
 	return counter.n, nil
 }
 
-// Check is a readiness probe: the bucket exists and the credentials can reach it.
+// Check is a readiness probe scoped to the uploads prefix.
 func (s *Storage) Check(ctx context.Context) error {
-	if _, err := s.client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(s.bucket)}); err != nil {
+	if _, err := s.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+		Bucket:  aws.String(s.bucket),
+		Prefix:  aws.String("uploads/"),
+		MaxKeys: aws.Int32(1),
+	}); err != nil {
 		return fmt.Errorf("bucket %s: %w", s.bucket, err)
 	}
 	return nil
